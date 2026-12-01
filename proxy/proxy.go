@@ -60,9 +60,8 @@ type Proxy struct {
 	// being cancelled.
 	Timeout time.Duration
 
-	// Maximum number of inflight requests. Further UDP requests receive
-	// SERVFAIL and further TCP connections are closed without blocking a
-	// listener loop.
+	// Maximum number of inflight requests. At the limit, further UDP requests
+	// receive SERVFAIL and TCP requests close the requesting connection.
 	MaxInflightRequests uint
 
 	// QueryLog specifies an optional log function called for each received query.
@@ -115,6 +114,7 @@ func (p Proxy) ListenAndServe(ctx context.Context) error {
 	errs := make(chan error, expReturns)
 	var closeAll []func() error
 	var closeAllMu sync.Mutex
+	tcpConnections := make(chan struct{}, maxTCPConnections)
 	inflightRequests := make(chan struct{}, p.maxInflightRequests())
 
 	for _, addr := range addrs {
@@ -143,7 +143,7 @@ func (p Proxy) ListenAndServe(ctx context.Context) error {
 				closeAllMu.Lock()
 				closeAll = append(closeAll, tcp.Close)
 				closeAllMu.Unlock()
-				err = p.serveTCP(tcp, inflightRequests)
+				err = p.serveTCP(tcp, inflightRequests, tcpConnections)
 			}
 			cancel()
 			if err != nil {
