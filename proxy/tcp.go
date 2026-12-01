@@ -21,6 +21,9 @@ const maxTCPSize = 65535
 type tcpBuf [maxTCPSize]byte
 
 var tcpClientReadTimeout = 10 * time.Second
+var tcpClientWriteTimeout = 10 * time.Second
+
+const maxTCPPipelinedRequests = 4
 
 func (p Proxy) serveTCP(l net.Listener, inflightRequests chan struct{}) error {
 	bpool := &sync.Pool{
@@ -55,13 +58,13 @@ func (p Proxy) serveTCPConn(c net.Conn, inflightRequests chan struct{}, bpool *s
 	sourceIP := addrIP(remoteAddr)
 	localPort := addrPort(localAddr)
 	remotePort := addrPort(remoteAddr)
+	var writeMu sync.Mutex
+	pending := make(chan struct{}, maxTCPPipelinedRequests)
 
 	for {
+		pending <- struct{}{}
 		if tcpClientReadTimeout > 0 {
 			_ = c.SetReadDeadline(time.Now().Add(tcpClientReadTimeout))
-		}
-		if !tryAcquireRequest(inflightRequests) {
-			return errTooManyInflightRequests
 		}
 		bp := bpool.Get().(*tcpBuf)
 		buf := bp[:]
@@ -69,7 +72,7 @@ func (p Proxy) serveTCPConn(c net.Conn, inflightRequests chan struct{}, bpool *s
 		_ = c.SetReadDeadline(time.Time{})
 		if err != nil {
 			bpool.Put(bp)
-			<-inflightRequests
+			<-pending
 			if err == io.EOF {
 				return nil
 			}
@@ -77,8 +80,13 @@ func (p Proxy) serveTCPConn(c net.Conn, inflightRequests chan struct{}, bpool *s
 		}
 		if qsize <= 14 {
 			bpool.Put(bp)
-			<-inflightRequests
+			<-pending
 			return fmt.Errorf("query too small: %d", qsize)
+		}
+		if !tryAcquireRequest(inflightRequests) {
+			bpool.Put(bp)
+			<-pending
+			return errTooManyInflightRequests
 		}
 		start := time.Now()
 		go func(bp *tcpBuf, qsize int, start time.Time) {
@@ -92,15 +100,23 @@ func (p Proxy) serveTCPConn(c net.Conn, inflightRequests chan struct{}, bpool *s
 			}
 			rbp := bpool.Get().(*tcpBuf)
 			rbuf := rbp[:]
+			released := false
+			release := func() {
+				if !released {
+					bpool.Put(bp)
+					bpool.Put(rbp)
+					<-inflightRequests
+					released = true
+				}
+			}
+			defer func() { <-pending }()
 			defer func() {
 				if r := recover(); r != nil {
 					stackBuf := make([]byte, 64<<10)
 					stackBuf = stackBuf[:runtime.Stack(stackBuf, false)]
 					err = fmt.Errorf("panic: %v: %s", r, string(stackBuf))
 				}
-				bpool.Put(bp)
-				bpool.Put(rbp)
-				<-inflightRequests
+				release()
 				p.logQuery(QueryInfo{
 					SourceIP:          sourceIP,
 					RemotePort:        remotePort,
@@ -122,26 +138,41 @@ func (p Proxy) serveTCPConn(c net.Conn, inflightRequests chan struct{}, bpool *s
 			if err != nil {
 				// Malformed query: reply with FORMERR and skip upstream resolution.
 				rsize = replyRCode(dnsmessage.RCodeFormatError, q, rbuf)
-				werr := writeTCP(c, rbuf[:rsize])
-				if werr != nil {
-					// Keep the parse error but include the write error.
-					err = fmt.Errorf("%v (write: %w)", err, werr)
+			} else {
+				ctx := context.Background()
+				if p.Timeout > 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, p.Timeout)
+					defer cancel()
 				}
-				return
+				if rsize, ri, err = p.Resolve(ctx, q, rbuf); err != nil || rsize <= 0 || rsize > maxTCPSize {
+					rsize = replyRCode(dnsmessage.RCodeServerFailure, q, rbuf)
+				}
 			}
-			ctx := context.Background()
-			if p.Timeout > 0 {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, p.Timeout)
-				defer cancel()
+			// The response owns a right-sized frame, so neither the shared query
+			// slot nor pooled buffers are held while a client delays reading.
+			frame := make([]byte, 2+rsize)
+			binary.BigEndian.PutUint16(frame, uint16(rsize))
+			copy(frame[2:], rbuf[:rsize])
+			// EDNS client addresses can point into the pooled request buffer.
+			q.PeerIP = append(net.IP(nil), q.PeerIP...)
+			release()
+			writeMu.Lock()
+			if tcpClientWriteTimeout > 0 {
+				_ = c.SetWriteDeadline(time.Now().Add(tcpClientWriteTimeout))
 			}
-			if rsize, ri, err = p.Resolve(ctx, q, rbuf); err != nil || rsize <= 0 || rsize > maxTCPSize {
-				rsize = replyRCode(dnsmessage.RCodeServerFailure, q, rbuf)
+			n, werr := c.Write(frame)
+			if werr == nil && n != len(frame) {
+				werr = io.ErrShortWrite
 			}
-			werr := writeTCP(c, rbuf[:rsize])
+			if werr != nil {
+				_ = c.Close()
+			}
+			writeMu.Unlock()
 			if err == nil {
-				// Do not overwrite resolve error when on cache fallback.
 				err = werr
+			} else if werr != nil {
+				err = fmt.Errorf("%v (write: %w)", err, werr)
 			}
 		}(bp, qsize, start)
 	}
@@ -156,12 +187,4 @@ func readTCP(r io.Reader, buf []byte) (int, error) {
 		return -1, errors.New("message too large")
 	}
 	return io.ReadFull(r, buf[:length])
-}
-
-func writeTCP(c net.Conn, buf []byte) error {
-	if err := binary.Write(c, binary.BigEndian, uint16(len(buf))); err != nil {
-		return err
-	}
-	_, err := c.Write(buf)
-	return err
 }
