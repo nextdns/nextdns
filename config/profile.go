@@ -12,6 +12,7 @@ type profile struct {
 	ID      string
 	Prefix  *net.IPNet
 	MAC     net.HardwareAddr
+	Iface   string
 	DestIPs []net.IP
 	User    string
 }
@@ -49,6 +50,7 @@ func newConfig(v string) (profile, error) {
 	} else if mac, err := net.ParseMAC(cond); err == nil {
 		c.MAC = mac
 	} else if iface, _ := net.InterfaceByName(cond); iface != nil {
+		c.Iface = cond
 		addrs, _ := iface.Addrs()
 		for _, addr := range addrs {
 			if ipnet, ok := addr.(*net.IPNet); ok {
@@ -87,7 +89,8 @@ func (p profile) Match(sourceIP, destIP net.IP, mac net.HardwareAddr, user strin
 			return false
 		}
 	}
-	if len(p.DestIPs) > 0 {
+	// An interface rule with no address matches nothing.
+	if p.Iface != "" {
 		if destIP == nil {
 			return false
 		}
@@ -102,7 +105,7 @@ func (p profile) Match(sourceIP, destIP net.IP, mac net.HardwareAddr, user strin
 }
 
 func (p profile) isDefault() bool {
-	return p.Prefix == nil && len(p.MAC) == 0 && len(p.DestIPs) == 0 && p.User == ""
+	return p.Prefix == nil && len(p.MAC) == 0 && p.Iface == "" && p.User == ""
 }
 
 func (p profile) String() string {
@@ -114,6 +117,9 @@ func (p profile) String() string {
 	}
 	if p.Prefix != nil {
 		return fmt.Sprintf("%s=%s", p.Prefix, p.ID)
+	}
+	if p.Iface != "" {
+		return fmt.Sprintf("%s=%s", p.Iface, p.ID)
 	}
 	return p.ID
 }
@@ -180,25 +186,13 @@ func (ps *Profiles) Set(value string) error {
 	for i, _p := range *ps {
 		if (p.User != "" && p.User == _p.User) ||
 			(p.MAC != nil && _p.MAC != nil && bytes.Equal(p.MAC, _p.MAC)) ||
-			(p.DestIPs != nil && _p.DestIPs != nil && ipListEqual(p.DestIPs, _p.DestIPs)) ||
+			(p.Iface != "" && p.Iface == _p.Iface) ||
 			(p.Prefix != nil && _p.Prefix != nil && p.Prefix.String() == _p.Prefix.String()) ||
-			(p.MAC == nil && p.Prefix == nil && p.DestIPs == nil && p.User == "" && _p.MAC == nil && _p.Prefix == nil && _p.DestIPs == nil && _p.User == "") {
+			(p.isDefault() && _p.isDefault()) {
 			(*ps)[i] = p
 			return nil
 		}
 	}
 	*ps = append(*ps, p)
 	return nil
-}
-
-func ipListEqual(a, b []net.IP) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if !a[i].Equal(b[i]) {
-			return false
-		}
-	}
-	return true
 }

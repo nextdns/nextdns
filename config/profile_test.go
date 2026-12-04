@@ -2,6 +2,7 @@ package config
 
 import (
 	"net"
+	"reflect"
 	"testing"
 )
 
@@ -141,5 +142,40 @@ func TestProfiles_Set_ReplacesUserRule(t *testing.T) {
 	}
 	if got := ps.GetWithUser(nil, nil, nil, "rs"); got != "profile2" {
 		t.Fatalf("Profiles.GetWithUser() = %v, want %v", got, "profile2")
+	}
+}
+
+func TestProfiles_InterfaceRuleRoundTrip(t *testing.T) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatalf("net.Interfaces() = Err %v", err)
+	}
+	var name string
+	for _, iface := range ifaces {
+		if addrs, _ := iface.Addrs(); iface.Flags&net.FlagLoopback != 0 && len(addrs) > 0 {
+			name = iface.Name
+			break
+		}
+	}
+	if name == "" {
+		t.Skip("no loopback interface with addresses")
+	}
+
+	var ps Profiles
+	for _, v := range []string{"default", name + "=first", name + "=second"} {
+		if err := ps.Set(v); err != nil {
+			t.Fatalf("Profiles.Set(%s) = Err %v", v, err)
+		}
+	}
+	want := []string{"default", name + "=second"}
+	if got := ps.Strings(); !reflect.DeepEqual(got, want) {
+		t.Errorf("Profiles.Strings() = %q, want %q", got, want)
+	}
+}
+
+func TestProfiles_InterfaceWithoutAddressDoesNotMatch(t *testing.T) {
+	ps := Profiles{{ID: "default"}, {ID: "vpn", Iface: "tun0"}}
+	if got := ps.Get(nil, net.ParseIP("192.0.2.1"), nil); got != "default" {
+		t.Errorf("Profiles.Get() = %q, want %q", got, "default")
 	}
 }
