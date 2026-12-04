@@ -4,15 +4,30 @@ on:
   pull_request_target:
     types: [closed]
 
+permissions:
+  pull-requests: read
+
 jobs:
   cleanup:
     runs-on: ubuntu-latest
     steps:
       - name: Delete snapshot
+        shell: bash
         run: |
-          aws s3 rm --recursive "s3://${AWS_BUCKET}/pr-${{ github.event.pull_request.number }}/"
-          aws s3 rm --recursive "s3://${AWS_BUCKET}/pr-${{ github.event.pull_request.number }}@"
+          state=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .state)
+          if [[ "$state" != closed ]]; then
+            exit 0
+          fi
+
+          aws s3api list-objects-v2 --bucket "$AWS_BUCKET" --prefix "pr-$PR_NUMBER" --delimiter / --output json |
+            jq -r --arg pattern "\\Apr-$PR_NUMBER(@[0-9a-f]{40})?/\\z" \
+              '.CommonPrefixes[]?.Prefix | select(test($pattern))' |
+            while IFS= read -r prefix; do
+              aws s3 rm --recursive "s3://$AWS_BUCKET/$prefix"
+            done
         env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           AWS_ACCESS_KEY_ID: ${{ secrets.S3_REPO_KEY }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.S3_REPO_SECRET }}
           AWS_DEFAULT_REGION: us-east-1
