@@ -683,7 +683,7 @@ install_type() {
     ubios)
         echo "ubios"
         ;;
-    arch|manjaro|steamos|edgeos|synology|clear-linux-os|solus|openbsd|netbsd|overthebox|vyos|firewalla|void|gentoo)
+    arch|manjaro|steamos|edgeos|synology|clear-linux-os|solus|openbsd|netbsd|overthebox|vyos|firewalla|void|gentoo|chimera)
         echo "bin"
         ;;
     *)
@@ -1003,7 +1003,7 @@ detect_os() {
                 fi
                 echo "$dist"; return 0
                 ;;
-            debian|ubuntu|elementary|raspbian|centos|fedora|rhel|arch|manjaro|openwrt|clear-linux-os|linuxmint|opensuse-tumbleweed|opensuse-leap|opensuse|solus|pop|neon|overthebox|sparky|vyos|void|alpine|Deepin|gentoo|steamos)
+            debian|ubuntu|elementary|raspbian|centos|fedora|rhel|arch|manjaro|openwrt|clear-linux-os|linuxmint|opensuse-tumbleweed|opensuse-leap|opensuse|solus|pop|neon|overthebox|sparky|vyos|void|alpine|Deepin|gentoo|steamos|chimera)
                 echo "$dist"; return 0
                 ;;
             esac
@@ -1110,7 +1110,7 @@ silent_exec() {
 
 bin_location() {
     case $OS in
-    centos|fedora|rhel|debian|ubuntu|elementary|raspbian|arch|manjaro|clear-linux-os|linuxmint|opensuse-tumbleweed|opensuse-leap|opensuse|solus|pop|neon|sparky|alpine|Deepin|gentoo)
+    centos|fedora|rhel|debian|ubuntu|elementary|raspbian|arch|manjaro|clear-linux-os|linuxmint|opensuse-tumbleweed|opensuse-leap|opensuse|solus|pop|neon|sparky|alpine|Deepin|gentoo|chimera)
         echo "/usr/bin/nextdns"
         ;;
     openwrt|overthebox)
