@@ -174,23 +174,6 @@ func (ps Profiles) HasInterfaceRules() bool {
 	return slices.ContainsFunc(ps, func(p profile) bool { return p.Iface != "" })
 }
 
-// NeedsInterfaces reports whether an interface rule could affect this query.
-// An earlier source or MAC match is conclusive even before addresses are known.
-func (ps Profiles) NeedsInterfaces(sourceIP, destIP net.IP, mac net.HardwareAddr) bool {
-	if destIP == nil {
-		return false
-	}
-	for _, p := range ps {
-		if p.Iface != "" {
-			return true
-		}
-		if !p.isDefault() && p.Match(sourceIP, destIP, mac, "") {
-			return false
-		}
-	}
-	return false
-}
-
 // WithInterfaces returns a copy with interface rules matched against the snapshot.
 func (ps Profiles) WithInterfaces(ifaces []netstatus.Interface) Profiles {
 	updated := slices.Clone(ps)

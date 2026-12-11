@@ -37,19 +37,6 @@ type HostResolver interface {
 	LookupHost(addr string) []string
 }
 
-// ReadyResolver answers SERVFAIL for queries its upstream cannot route yet.
-type ReadyResolver struct {
-	resolver.Resolver
-	Ready func(query.Query) bool
-}
-
-func (r ReadyResolver) Resolve(ctx context.Context, q query.Query, buf []byte) (int, resolver.ResolveInfo, error) {
-	if !r.Ready(q) {
-		return replyRCode(dnsmessage.RCodeServerFailure, q, buf), resolver.ResolveInfo{}, nil
-	}
-	return r.Resolver.Resolve(ctx, q, buf)
-}
-
 // Proxy is a DNS53 to DNS over anything proxy.
 type Proxy struct {
 	// Addrs specifies the TCP/UDP address to listen to, :53 if empty.

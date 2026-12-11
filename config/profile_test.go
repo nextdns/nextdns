@@ -224,30 +224,29 @@ func TestProfiles_InvalidCondition(t *testing.T) {
 	}
 }
 
-func TestProfiles_NeedsInterfaces(t *testing.T) {
+func TestProfiles_FirstInterfaceScan(t *testing.T) {
 	var ps Profiles
-	for _, rule := range []string{"default", "192.0.2.1=first", "00:11:22:33:44:55=second", "tun0=vpn", "192.0.2.2=last"} {
+	for _, rule := range []string{"default", "vpn0=vpn", "192.0.2.0/24=lan", "@alice=user"} {
 		if err := ps.Set(rule); err != nil {
 			t.Fatal(err)
 		}
 	}
 	dest := net.ParseIP("2001:db8::1")
-	mac, _ := net.ParseMAC("00:11:22:33:44:55")
+	scanned := ps.WithInterfaces([]netstatus.Interface{{Name: "vpn0", Addrs: []net.Addr{&net.IPNet{IP: dest}}}})
 	for _, tt := range []struct {
-		name     string
-		src, dst net.IP
-		mac      net.HardwareAddr
-		want     bool
+		name, source, user, before string
 	}{
-		{"earlier IP", net.ParseIP("192.0.2.1"), dest, nil, false},
-		{"earlier MAC", nil, dest, mac, false},
-		{"later IP", net.ParseIP("192.0.2.2"), dest, nil, true},
-		{"default", nil, dest, nil, true},
-		{"no destination", nil, nil, nil, false},
+		{"later subnet rule", "192.0.2.1", "", "lan"},
+		{"later user rule", "127.0.0.1", "alice", "user"},
+		{"default", "198.51.100.1", "", "default"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := ps.NeedsInterfaces(tt.src, tt.dst, tt.mac); got != tt.want {
-				t.Errorf("NeedsInterfaces() = %v, want %v", got, tt.want)
+			source := net.ParseIP(tt.source)
+			if got := ps.GetWithUser(source, dest, nil, tt.user); got != tt.before {
+				t.Errorf("before first scan: got %q, want %q", got, tt.before)
+			}
+			if got := scanned.GetWithUser(source, dest, nil, tt.user); got != "vpn" {
+				t.Errorf("after first scan: got %q, want vpn", got)
 			}
 		})
 	}

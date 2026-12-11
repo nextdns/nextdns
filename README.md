@@ -26,11 +26,10 @@ that interface. If the interface is absent or has no addresses, other profile ru
 continue to apply. NextDNS checks for interface changes every ten seconds and
 updates the rule when the interface appears, disappears, or changes addresses.
 
-The first interface scan runs in the background. Until it succeeds, a NextDNS
-query that could match an interface rule receives SERVFAIL so the client can
-retry. Local records, explicit forwarders, and queries matched by an earlier
-source IP or MAC rule can be served immediately. If a later scan fails,
-NextDNS keeps using the last complete snapshot.
+The first interface scan runs in the background. Until it succeeds, NextDNS skips
+interface rules and uses the next matching rule or the configured default. After
+a successful scan, interface rules participate in their configured order. If a
+later scan fails, NextDNS keeps using the last complete snapshot.
 
 ### OpenWrt IPv6 relay DNS
 
