@@ -169,7 +169,7 @@ func (m *Manager) testLocked(ctx context.Context) error {
 func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, error) {
 	m.debug("Finding best endpoint")
 	var firstEndpoint Endpoint
-	for _, p := range m.Providers {
+	for i, p := range m.Providers {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -192,7 +192,7 @@ func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, e
 			}
 			continue
 		}
-		for _, e := range endpoints {
+		for j, e := range endpoints {
 			ae := m.newActiveEndpointLocked(e)
 			// Discovery may return a fresh object equal to the active endpoint.
 			// Probe the retained transport that queries will actually use.
@@ -210,7 +210,15 @@ func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, e
 			if tester == nil {
 				tester = endpointTester(e)
 			}
-			probeCtx, cancel := context.WithTimeout(ctx, endpointProbeTimeout)
+			timeout := endpointProbeTimeout
+			if deadline, ok := ctx.Deadline(); ok {
+				// Share the remaining time among this provider's untested
+				// endpoints and the providers we still need to try.
+				laterProviders := len(m.Providers) - i - 1
+				remaining := len(endpoints) - j + laterProviders
+				timeout = min(timeout, time.Until(deadline)/time.Duration(remaining))
+			}
+			probeCtx, cancel := context.WithTimeout(ctx, timeout)
 			err = tester(probeCtx, TestDomain)
 			cancel()
 			if ctxErr := ctx.Err(); ctxErr != nil {

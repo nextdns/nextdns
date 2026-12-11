@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -54,6 +55,44 @@ func TestManager_DiscoveryTimeoutTriesLaterProviders(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestManager_StalledProbesLeaveTimeForFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		discovered := StaticProvider{
+			&DOHEndpoint{Hostname: "unicast1"}, &DOHEndpoint{Hostname: "unicast2"},
+			&DOHEndpoint{Hostname: "unicast3"}, &DOHEndpoint{Hostname: "unicast4"},
+		}
+		anycast := StaticProvider{
+			&DOHEndpoint{Hostname: "anycast1"}, &DOHEndpoint{Hostname: "anycast2"},
+		}
+		system := &DNSEndpoint{Addr: "192.0.2.1:53"}
+		var tried []Endpoint
+		m := Manager{
+			Providers: []Provider{discovered, anycast, StaticProvider{system}},
+			EndpointTester: func(e Endpoint) Tester {
+				return func(ctx context.Context, _ string) error {
+					tried = append(tried, e)
+					if e.Protocol() == ProtocolDNS {
+						return ctx.Err()
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				}
+			},
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), DefaultBackgroundTestTimeout)
+		defer cancel()
+		if err := m.Test(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if want := slices.Concat(discovered, anycast, StaticProvider{system}); !slices.Equal(tried, want) {
+			t.Errorf("probe order = %v, want %v", tried, want)
+		}
+		if got := m.activeEndpoint.Load().Endpoint; got != system {
+			t.Errorf("selected %v, want %v", got, system)
+		}
+	})
 }
 
 func TestManager_ExpiredDiscoveryKeepsActiveEndpoint(t *testing.T) {
