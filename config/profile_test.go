@@ -1,9 +1,12 @@
 package config
 
 import (
+	"errors"
 	"net"
 	"reflect"
 	"testing"
+
+	"github.com/nextdns/nextdns/netstatus"
 )
 
 func TestProfiles_Get(t *testing.T) {
@@ -201,10 +204,48 @@ func TestProfiles_UnavailableInterface(t *testing.T) {
 }
 
 func TestProfiles_InvalidCondition(t *testing.T) {
-	for _, rule := range []string{"=vpn", "@=vpn", "192.0.2.0/33=vpn", "2001:db8:::1=vpn"} {
+	for _, rule := range []string{"=vpn", "@=vpn", "192.0.2.0/33=vpn", "2001:db8:::1=vpn", "Guest #2=vpn"} {
 		var ps Profiles
 		if err := ps.Set(rule); err == nil {
 			t.Errorf("Profiles.Set(%q) succeeded, want error", rule)
 		}
+	}
+}
+
+func TestInterfaceProfileLookupError(t *testing.T) {
+	want := errors.New("list interfaces: too many open files")
+	_, err := newConfig("tun0=vpn", func(string) ([]netstatus.Interface, error) { return nil, want })
+	if !errors.Is(err, want) {
+		t.Errorf("newConfig error = %v, want %v", err, want)
+	}
+}
+
+func TestProfiles_InterfaceChanges(t *testing.T) {
+	oldIP := net.ParseIP("192.0.2.1")
+	newIP := net.ParseIP("2001:db8::1")
+	ps := Profiles{{ID: "default"}, {ID: "vpn", Iface: "tun0"}}
+	for _, tt := range []struct {
+		name                   string
+		ifaces                 []netstatus.Interface
+		oldProfile, newProfile string
+	}{
+		{"appeared", []netstatus.Interface{{Name: "tun0", Addrs: []net.Addr{&net.IPNet{IP: oldIP}}}}, "vpn", "default"},
+		{"renumbered", []netstatus.Interface{{Name: "tun0", Addrs: []net.Addr{&net.IPNet{IP: newIP}}}}, "default", "vpn"},
+		{"removed", []netstatus.Interface{{Name: "eth0", Addrs: []net.Addr{&net.IPNet{IP: newIP}}}}, "default", "default"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			oldMatch, newMatch := ps.Get(nil, oldIP, nil), ps.Get(nil, newIP, nil)
+			updated := ps.WithInterfaces(tt.ifaces)
+			if got := updated.Get(nil, oldIP, nil); got != tt.oldProfile {
+				t.Errorf("old address matched %q, want %q", got, tt.oldProfile)
+			}
+			if got := updated.Get(nil, newIP, nil); got != tt.newProfile {
+				t.Errorf("new address matched %q, want %q", got, tt.newProfile)
+			}
+			if ps.Get(nil, oldIP, nil) != oldMatch || ps.Get(nil, newIP, nil) != newMatch {
+				t.Error("refresh modified the previous snapshot")
+			}
+			ps = updated
+		})
 	}
 }

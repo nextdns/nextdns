@@ -349,6 +349,8 @@ func run(args []string) error {
 	p.resolver.DNS53.MaxTTL = maxTTL
 	p.resolver.DOH.MaxTTL = maxTTL
 
+	var profiles atomic.Pointer[config.Profiles]
+	profiles.Store(&c.Profile)
 	if len(c.Profile) == 0 || (len(c.Profile) == 1 && c.Profile.Get(nil, nil, nil) != "") {
 		// Optimize for no dynamic configuration.
 		profileID := c.Profile.Get(nil, nil, nil)
@@ -359,10 +361,11 @@ func run(args []string) error {
 	} else {
 		hasUserRules := c.Profile.HasUserRules()
 		p.resolver.DOH.GetProfileURL = func(q query.Query) (string, string) {
-			profileID := c.Profile.Get(q.PeerIP, q.LocalIP, q.MAC)
+			var user string
 			if hasUserRules && q.PeerIP.IsLoopback() {
-				profileID = c.Profile.GetWithUser(q.PeerIP, q.LocalIP, q.MAC, host.ActiveUser())
+				user = host.ActiveUser()
 			}
+			profileID := profiles.Load().GetWithUser(q.PeerIP, q.LocalIP, q.MAC, user)
 			return "https://dns.nextdns.io/" + profileID, profileID
 		}
 	}
@@ -430,7 +433,7 @@ func run(args []string) error {
 				return d
 			})
 		}
-		setupClientReporting(p, &c.Profile, r)
+		setupClientReporting(p, r)
 	}
 	if p.Proxy.DiscoveryResolver == nil && c.DiscoveryDNS != "" {
 		p.Proxy.DiscoveryResolver = &discovery.DNS{Upstream: c.DiscoveryDNS}
@@ -503,28 +506,24 @@ func run(args []string) error {
 	p.ErrorLog = func(err error) {
 		log.Error(err)
 	}
-	if localhostMode {
-		// If only listening on localhost, we may be running on a laptop or
-		// other sort of device that might change network from time to time.
-		// When such change is detected, it better to trigger a re-negotiation
-		// of the best endpoint sooner than later. We also reset the startup
-		// time so plain DNS fallback happen again (useful for captive portals).
+	hasInterfaceRules := c.Profile.HasInterfaceRules()
+	if localhostMode || hasInterfaceRules {
 		p.OnInit = append(p.OnInit, func(ctx context.Context) {
-			netChange := make(chan netstatus.Change, 1)
-			netstatus.Notify(netChange)
-			defer netstatus.Stop(netChange)
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case c := <-netChange:
-					log.Infof("Network change detected: %s", c)
-					startupUnix.Store(time.Now().UnixNano()) // reset the startup marker so DNS fallback can happen again.
-					if err := p.resolver.Manager.Test(ctx); err != nil && !errors.Is(err, context.Canceled) {
-						log.Errorf("Test after network change failed: %v", err)
-					}
+			netstatus.Watch(ctx, func(change netstatus.Change, ifaces []netstatus.Interface) {
+				if hasInterfaceRules {
+					updated := c.Profile.WithInterfaces(ifaces)
+					profiles.Store(&updated)
 				}
-			}
+				if !localhostMode || !change.Changed() {
+					return
+				}
+				log.Infof("Network change detected: %s", change)
+				// Recheck the endpoint and allow captive portal fallback on the new network.
+				startupUnix.Store(time.Now().UnixNano())
+				if err := p.resolver.Manager.Test(ctx); err != nil && !errors.Is(err, context.Canceled) {
+					log.Errorf("Test after network change failed: %v", err)
+				}
+			}, func(err error) { log.Errorf("Check network interfaces: %v", err) })
 		})
 	}
 
@@ -690,7 +689,7 @@ func nextdnsEndpointManager(log host.Logger, debug bool, canFallback func() bool
 	return m
 }
 
-func setupClientReporting(p *proxySvc, conf *config.Profiles, r discovery.Resolver) {
+func setupClientReporting(p *proxySvc, r discovery.Resolver) {
 	deviceName, _ := host.Name()
 	deviceID, _ := machineid.ProtectedID("NextDNS")
 	deviceModel := host.Model()
@@ -707,7 +706,7 @@ func setupClientReporting(p *proxySvc, conf *config.Profiles, r discovery.Resolv
 			ci.IP = q.PeerIP.String()
 			ci.Name = normalizeName(r.LookupAddr(q.PeerIP.String()))
 			if q.MAC != nil {
-				ci.ID = shortID(conf.Get(q.PeerIP, q.LocalIP, q.MAC), q.MAC)
+				ci.ID = shortID(q.Profile, q.MAC)
 				hex := q.MAC.String()
 				if len(hex) >= 8 {
 					// Only send the manufacturer part of the MAC.
@@ -724,7 +723,7 @@ func setupClientReporting(p *proxySvc, conf *config.Profiles, r discovery.Resolv
 				}
 			}
 			if ci.ID == "" {
-				ci.ID = shortID(conf.Get(q.PeerIP, q.LocalIP, q.MAC), q.PeerIP)
+				ci.ID = shortID(q.Profile, q.PeerIP)
 			}
 			return
 		}

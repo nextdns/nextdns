@@ -19,6 +19,13 @@ nextdns completion fish > ~/.config/fish/completions/nextdns.fish
 Use `nextdns cache-stats` for cache diagnostics. The `cache-keys` command has been
 removed.
 
+### Interface-based profiles
+
+A rule such as `-profile tun0=abc123` matches queries received on the addresses of
+that interface. If the interface is absent or has no addresses, other profile rules
+continue to apply. NextDNS checks for interface changes every ten seconds and
+updates the rule when the interface appears, disappears, or changes addresses.
+
 ### OpenWrt IPv6 relay DNS
 
 With `setup-router` enabled, NextDNS replaces the IPv6 DNS servers advertised by

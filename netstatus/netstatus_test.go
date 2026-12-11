@@ -1,16 +1,20 @@
 package netstatus
 
 import (
+	"context"
+	"errors"
 	"net"
 	"runtime"
+	"slices"
 	"testing"
+	"time"
 )
 
 func Test_diff(t *testing.T) {
 	tests := []struct {
 		name string
-		old  []net.Interface
-		new  []net.Interface
+		old  []Interface
+		new  []Interface
 		want string
 	}{
 		{
@@ -21,61 +25,67 @@ func Test_diff(t *testing.T) {
 		},
 		{
 			"new interface",
-			[]net.Interface{},
-			[]net.Interface{
-				net.Interface{Name: "eth0"},
+			[]Interface{},
+			[]Interface{
+				{Name: "eth0"},
 			},
 			"eth0 added",
 		},
 		{
 			"new interface inserted",
-			[]net.Interface{
-				net.Interface{Name: "lo"},
+			[]Interface{
+				{Name: "lo"},
 			},
-			[]net.Interface{
-				net.Interface{Name: "lo"},
-				net.Interface{Name: "eth0"},
+			[]Interface{
+				{Name: "eth0"},
+				{Name: "lo"},
 			},
 			"eth0 added",
 		},
 		{
 			"interface removed",
-			[]net.Interface{
-				net.Interface{Name: "eth0"},
+			[]Interface{
+				{Name: "eth0"},
 			},
-			[]net.Interface{},
+			[]Interface{},
 			"eth0 removed",
 		},
 		{
 			"interface removed head",
-			[]net.Interface{
-				net.Interface{Name: "eth0"},
-				net.Interface{Name: "lo"},
+			[]Interface{
+				{Name: "eth0"},
+				{Name: "lo"},
 			},
-			[]net.Interface{
-				net.Interface{Name: "lo"},
+			[]Interface{
+				{Name: "lo"},
 			},
 			"eth0 removed",
 		},
 		{
 			"interface up",
-			[]net.Interface{
-				net.Interface{Name: "eth0"},
+			[]Interface{
+				{Name: "eth0"},
 			},
-			[]net.Interface{
-				net.Interface{Name: "eth0", Flags: net.FlagUp},
+			[]Interface{
+				{Name: "eth0", Flags: net.FlagUp},
 			},
 			"eth0 up",
 		},
 		{
 			"interface down",
-			[]net.Interface{
-				net.Interface{Name: "eth0", Flags: net.FlagUp},
+			[]Interface{
+				{Name: "eth0", Flags: net.FlagUp},
 			},
-			[]net.Interface{
-				net.Interface{Name: "eth0"},
+			[]Interface{
+				{Name: "eth0"},
 			},
 			"eth0 down",
+		},
+		{
+			"address changed",
+			[]Interface{{Name: "tun0", Addrs: []net.Addr{strAddr("192.0.2.1/32")}}},
+			[]Interface{{Name: "tun0", Addrs: []net.Addr{strAddr("192.0.2.2/32")}}},
+			"tun0 192.0.2.1/32 removed",
 		},
 	}
 	for _, tt := range tests {
@@ -136,5 +146,43 @@ func TestNotifyStopConcurrent(t *testing.T) {
 		Notify(c)
 		runtime.Gosched()
 		Stop(c)
+	}
+}
+
+func TestWatchRetriesIncompleteSnapshots(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ticks := make(chan time.Time)
+	close(ticks) // Advance one poll per read.
+	wantErr := errors.New("address enumeration failed")
+	old := []Interface{{Name: "tun0", Addrs: []net.Addr{strAddr("192.0.2.1/32")}}}
+	updated := []Interface{{Name: "tun0", Addrs: []net.Addr{strAddr("192.0.2.2/32")}}}
+	reads := []struct {
+		ifaces []Interface
+		err    error
+	}{{nil, wantErr}, {old, nil}, {nil, wantErr}, {old, nil}, {updated, nil}, {[]Interface{}, nil}}
+	var changes []Change
+	var failures int
+	watch(ctx, ticks, func(string) ([]Interface, error) {
+		if len(reads) == 0 {
+			t.Fatal("unexpected extra poll")
+		}
+		r := reads[0]
+		reads = reads[1:]
+		return r.ifaces, r.err
+	}, func(c Change, _ []Interface) {
+		changes = append(changes, c)
+		if len(reads) == 0 {
+			cancel()
+		}
+	}, func(err error) {
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		failures++
+	})
+	want := []Change{"", "tun0 192.0.2.1/32 removed", "tun0 removed"}
+	if failures != 2 || !slices.Equal(changes, want) {
+		t.Errorf("got %d errors and changes %q, want 2 errors and %q", failures, changes, want)
 	}
 }

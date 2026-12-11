@@ -25,8 +25,6 @@ var handlers struct {
 }
 
 var cancel context.CancelFunc
-var stateMu sync.Mutex
-var prevInterfaces []net.Interface
 
 // Notify sends a Change to c any time the network interfaces status change.
 func Notify(c chan<- Change) {
@@ -73,45 +71,81 @@ func broadcast(c Change) {
 	}
 }
 
+// Interface is the state of a network interface at the time it was read.
+type Interface struct {
+	Name  string
+	Flags net.Flags
+	Addrs []net.Addr
+}
+
+// Interfaces reads the named interface, or all interfaces if name is empty.
+// An absent name yields an empty snapshot. An incomplete read returns an error.
+func Interfaces(name string) ([]Interface, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, fmt.Errorf("list interfaces: %w", err)
+	}
+	snapshot := make([]Interface, 0)
+	for _, iface := range ifaces {
+		if name != "" && iface.Name != name {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			return nil, fmt.Errorf("read addresses for %s: %w", iface.Name, err)
+		}
+		snapshot = append(snapshot, Interface{Name: iface.Name, Flags: iface.Flags, Addrs: addrs})
+	}
+	sort.Slice(snapshot, func(i, j int) bool { return snapshot[i].Name < snapshot[j].Name })
+	return snapshot, nil
+}
+
 func startChecker(ctx context.Context) {
+	Watch(ctx, func(c Change, _ []Interface) {
+		if c.Changed() {
+			broadcast(c)
+		}
+	}, nil)
+}
+
+// Watch reports the first complete snapshot (with an empty Change) and each
+// subsequent change. Failed reads leave the previous snapshot in effect.
+func Watch(ctx context.Context, update func(Change, []Interface), onError func(error)) {
 	tick := time.NewTicker(10 * time.Second)
 	defer tick.Stop()
-	_, _ = changed() // init
-	for {
-		select {
-		case <-tick.C:
-			if c, err := changed(); err == nil && c.Changed() {
-				broadcast(c)
+	watch(ctx, tick.C, Interfaces, update, onError)
+}
+
+func watch(ctx context.Context, ticks <-chan time.Time, read func(string) ([]Interface, error), update func(Change, []Interface), onError func(error)) {
+	var prev []Interface
+	for ctx.Err() == nil {
+		current, err := read("")
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			if onError != nil {
+				onError(err)
 			}
+		} else {
+			change := Change(diff(prev, current))
+			if prev == nil || change.Changed() {
+				update(change, current)
+			}
+			prev = current
+		}
+		select {
 		case <-ctx.Done():
 			return
+		case <-ticks:
 		}
 	}
 }
 
-func changed() (Change, error) {
-	stateMu.Lock()
-	defer stateMu.Unlock()
-
-	newInterfaces, err := net.Interfaces()
-	if err != nil {
-		return "", err
-	}
-	c := Change(diff(prevInterfaces, newInterfaces))
-	prevInterfaces = newInterfaces
-	return c, nil
-}
-
-func diff(old, new []net.Interface) string {
+func diff(old, new []Interface) string {
 	if old == nil || new == nil {
 		return ""
 	}
-	sort.Slice(old, func(i, j int) bool {
-		return old[i].Name < old[j].Name
-	})
-	sort.Slice(new, func(i, j int) bool {
-		return new[i].Name < new[j].Name
-	})
 	l := len(old)
 	if l2 := len(new); l2 > l {
 		l = l2
@@ -140,9 +174,7 @@ func diff(old, new []net.Interface) string {
 			}
 			return fmt.Sprintf("%s flag %v -> %v", new[i].Name, old[i].Flags, new[i].Flags)
 		}
-		oldAddrs, _ := old[i].Addrs()
-		newAddrs, _ := new[i].Addrs()
-		if d := diffAddrs(oldAddrs, newAddrs); d != "" {
+		if d := diffAddrs(old[i].Addrs, new[i].Addrs); d != "" {
 			return fmt.Sprintf("%s %s", new[i].Name, d)
 		}
 	}

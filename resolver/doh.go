@@ -56,13 +56,14 @@ type DOH struct {
 
 // resolve perform the the DoH call.
 func (r *DOH) resolve(ctx context.Context, q query.Query, buf []byte, rt http.RoundTripper, limiter *requestLimiter) (n int, i ResolveInfo, err error) {
-	var ci ClientInfo
-	if r.ClientInfo != nil {
-		ci = r.ClientInfo(q)
-	}
 	url := r.URL
 	if r.GetProfileURL != nil {
 		url, i.Profile = r.GetProfileURL(q)
+	}
+	var ci ClientInfo
+	if r.ClientInfo != nil {
+		q.Profile = i.Profile
+		ci = r.ClientInfo(q)
 	}
 	if url == "" {
 		url = "https://0.0.0.0"

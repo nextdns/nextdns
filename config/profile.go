@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
+
+	"github.com/nextdns/nextdns/netstatus"
 )
 
 // profile defines a profile ID with some optional conditions.
@@ -18,7 +21,7 @@ type profile struct {
 }
 
 // newConfig parses a configuration id with an optional condition.
-func newConfig(v string) (profile, error) {
+func newConfig(v string, interfaces func(string) ([]netstatus.Interface, error)) (profile, error) {
 	before, after, ok := strings.Cut(v, "=")
 	if !ok {
 		return profile{ID: v}, nil
@@ -50,23 +53,35 @@ func newConfig(v string) (profile, error) {
 	} else if mac, err := net.ParseMAC(cond); err == nil {
 		c.MAC = mac
 	} else {
-		c.Iface = cond
-		iface, err := net.InterfaceByName(cond)
+		if cond == "" || strings.Contains(cond, " #") || strings.ContainsAny(cond, "\x00\r\n") {
+			return profile{}, fmt.Errorf("%q: invalid interface condition", cond)
+		}
+		ifaces, err := interfaces(cond)
 		if err != nil {
-			if cond == "" || strings.ContainsAny(cond, "/:\x00\r\n") {
-				return profile{}, fmt.Errorf("%s: invalid condition format", cond)
-			}
-			// Keep the rule inactive until the config is loaded with the interface present.
-			return c, nil
+			return profile{}, err
 		}
-		addrs, _ := iface.Addrs()
-		for _, addr := range addrs {
-			if ipnet, ok := addr.(*net.IPNet); ok {
-				c.DestIPs = append(c.DestIPs, ipnet.IP)
-			}
+		if len(ifaces) == 0 && strings.ContainsAny(cond, "/:") {
+			return profile{}, fmt.Errorf("%s: invalid condition format", cond)
 		}
+		c.Iface = cond
+		c.setInterfaceIPs(ifaces)
 	}
 	return c, nil
+}
+
+func (p *profile) setInterfaceIPs(ifaces []netstatus.Interface) {
+	p.DestIPs = nil
+	for _, iface := range ifaces {
+		if iface.Name != p.Iface {
+			continue
+		}
+		for _, addr := range iface.Addrs {
+			if ipnet, ok := addr.(*net.IPNet); ok {
+				p.DestIPs = append(p.DestIPs, ipnet.IP)
+			}
+		}
+		return
+	}
 }
 
 // Match returns true if the rule matches ip or interface and mac.
@@ -157,6 +172,21 @@ func (ps *Profiles) get(sourceIP, destIP net.IP, mac net.HardwareAddr, user stri
 	return def
 }
 
+func (ps Profiles) HasInterfaceRules() bool {
+	return slices.ContainsFunc(ps, func(p profile) bool { return p.Iface != "" })
+}
+
+// WithInterfaces returns a copy with interface rules matched against the snapshot.
+func (ps Profiles) WithInterfaces(ifaces []netstatus.Interface) Profiles {
+	updated := slices.Clone(ps)
+	for i := range updated {
+		if updated[i].Iface != "" {
+			updated[i].setInterfaceIPs(ifaces)
+		}
+	}
+	return updated
+}
+
 func (ps *Profiles) HasUserRules() bool {
 	for _, p := range *ps {
 		if p.User != "" {
@@ -184,7 +214,7 @@ func (ps *Profiles) Strings() []string {
 
 // Set is the method to set the flag value, part of the flag.Value interface.
 func (ps *Profiles) Set(value string) error {
-	p, err := newConfig(value)
+	p, err := newConfig(value, netstatus.Interfaces)
 	if err != nil {
 		return err
 	}
