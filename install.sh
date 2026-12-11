@@ -65,7 +65,7 @@ install() {
                 log_error "Installation failed: binary not installed in $NEXTDNS_BIN"
                 return 1
             fi
-            configure
+            configure || exit 1
             post_install
             exit 0
         fi
@@ -119,6 +119,9 @@ precheck() {
 configure() {
     log_debug "Start configure"
     precheck
+    if ! saved_config=$("$NEXTDNS_BIN" config 2>/dev/null) && [ -z "${CONFIG_ID:-$PROFILE_ID}" ]; then
+        saved_config=$(asroot "$NEXTDNS_BIN" config) || return 1
+    fi
     args=""
     add_arg() {
         for value in $2; do
@@ -136,8 +139,16 @@ configure() {
         # shellcheck disable=SC2046
         add_arg "$arg" $(ask_bool "$msg" "$default")
     }
-    # Use profile from now on
-    add_arg profile "$(get_profile_id)"
+    if [ -n "${CONFIG_ID:-$PROFILE_ID}" ]; then
+        add_arg profile "${CONFIG_ID:-$PROFILE_ID}"
+    else
+        profiles=$(get_profiles) || return 1
+        while IFS= read -r profile; do
+            set -- "$@" "-profile=$profile"
+        done <<EOF
+$profiles
+EOF
+    fi
 
     doc "Sending your devices name lets you filter analytics and logs by device."
     add_arg_bool_ask report-client-info 'Report device name?' true
@@ -186,7 +197,7 @@ configure() {
         add_arg_bool_ask auto-activate 'Automatically setup local host DNS?' true
     fi
     # shellcheck disable=SC2086
-    asroot "$NEXTDNS_BIN" install $args
+    asroot "$NEXTDNS_BIN" install "$@" $args
 }
 
 post_install() {
@@ -694,7 +705,7 @@ install_type() {
 }
 
 get_config() {
-    "$NEXTDNS_BIN" config | grep -E "^$1 " | cut -d' ' -f 2
+    printf '%s\n' "$saved_config" | sed -n "s/^$1 //p"
 }
 
 get_config_bool() {
@@ -707,27 +718,45 @@ get_config_bool() {
     echo "$2"
 }
 
-get_profile_id() {
+can_list_interface_rules() {
+    # Older clients print interface rules as bare IDs.
+    case $GOOS in
+    linux) iface=lo ;;
+    *) iface=lo0 ;;
+    esac
+    rule="$iface=123abc"
+    "$NEXTDNS_BIN" config list -config-file /dev/null "-profile=$rule" 2>/dev/null |
+        grep -Fxq "profile $rule"
+}
+
+get_profiles() {
     log_debug "Get profile ID"
-    if [ "$CONFIG_ID" ]; then
+    profiles=$(get_config profile)
+    if [ -z "$profiles" ]; then
         # backward compat
-        PROFILE_ID="$CONFIG_ID"
+        profiles=$(get_config config)
     fi
-    while [ -z "$PROFILE_ID" ]; do
-        default=
-        prev_id=$(get_config profile)
-        if [ -z "$prev_id" ]; then
-            # backward compat
-            prev_id=$(get_config config)
+    default=
+    if [ -n "$profiles" ]; then
+        bare=$(printf '%s\n' "$profiles" | grep -vc '=')
+        if [ "$bare" -gt 1 ] || { [ "$bare" -eq 1 ] && ! can_list_interface_rules; }; then
+            println "Enter a profile ID to replace the saved rules, or cancel to keep your configuration."
+            profiles=
+        else
+            case "$profiles" in
+            *=*) default=" (Enter to keep saved rules)" ;;
+            *) default=" (default=$profiles)" ;;
+            esac
         fi
-        if [ "$prev_id" ]; then
-            log_debug "Previous profile ID: $prev_id"
-            default=" (default=$prev_id)"
-        fi
+    fi
+    while true; do
         print "NextDNS Profile ID%s: " "$default"
-        read -r id
+        read -r id || return 1
         if [ -z "$id" ]; then
-            id=$prev_id
+            case "$profiles" in
+            *=*) printf '%s\n' "$profiles"; return 0 ;;
+            *) id=$profiles ;;
+            esac
         fi
         if printf '%s\n' "$id" | LC_ALL=C grep -qE '^[0-9a-z]{6,10}$'; then
             PROFILE_ID=$id
@@ -1091,8 +1120,17 @@ asroot() {
     elif [ "$(command -v sudo 2>/dev/null)" ]; then
         sudo "$@"
     else
-        echo "Root required"
-        su -m root -c "$*"
+        echo "Root required" >&2
+        (
+            # su -m can use the caller's login shell. Expand the saved arguments in sh.
+            su_command=exec
+            while [ "$#" -gt 0 ]; do
+                export "NEXTDNS_SU_ARG_$#=$1"
+                su_command="$su_command \"\$NEXTDNS_SU_ARG_$#\""
+                shift
+            done
+            su -m root -c "exec /bin/sh -c '$su_command'"
+        )
     fi
 }
 
