@@ -174,7 +174,10 @@ func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, e
 			return nil, err
 		}
 		m.debugf("Provider %s", p)
-		endpoints, err := p.GetEndpoints(ctx)
+		// Leave time to try later providers if discovery stalls.
+		discoveryCtx, cancel := context.WithTimeout(ctx, endpointProbeTimeout)
+		endpoints, err := p.GetEndpoints(discoveryCtx)
+		cancel()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}

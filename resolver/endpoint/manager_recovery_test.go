@@ -9,6 +9,53 @@ import (
 	"time"
 )
 
+func TestManager_DiscoveryTimeoutTriesLaterProviders(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		staticWorks bool
+	}{
+		{"static DoH available", true},
+		{"only system DNS available", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				blocked := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				})
+				static := &DOHEndpoint{Hostname: "static", transport: blocked}
+				system := &DNSEndpoint{Addr: "192.0.2.1:53"}
+				var want Endpoint = system
+				if tc.staticWorks {
+					static.transport = &errTransport{}
+					want = static
+				}
+				m := Manager{
+					Providers: []Provider{
+						&SourceHTTPSSVCProvider{Hostname: "discovery.example", Source: &DOHEndpoint{transport: blocked}},
+						StaticProvider{static},
+						StaticProvider{system},
+					},
+					EndpointTester: func(e Endpoint) Tester {
+						if e == system {
+							return func(context.Context, string) error { return nil }
+						}
+						return nil
+					},
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), DefaultBackgroundTestTimeout)
+				defer cancel()
+				if err := m.Test(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if got := m.activeEndpoint.Load().Endpoint; got != want {
+					t.Errorf("selected %v, want %v", got, want)
+				}
+			})
+		})
+	}
+}
+
 func TestManager_ExpiredDiscoveryKeepsActiveEndpoint(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		active := &DOHEndpoint{Hostname: "primary", transport: &errTransport{}}
