@@ -124,7 +124,8 @@ func (c *Config) flagSet(cmd string) flagSet {
 			"* 00:1c:42:2e:60:4a=c2ke6y: A MAC address can be used to restrict\n"+
 			"  profile to a specific host on the LAN.\n"+
 			"* eth0=c2ke6y: An interface name can be used to restrict a profile\n"+
-			"  to all hosts behind this interface.\n"+
+			"  to all hosts behind this interface. Addresses are read at startup.\n"+
+			"  If the interface is unavailable, the rule matches no queries.\n"+
 			"* @alice=c2ke6y: On macOS, Windows and Linux (systemd-logind), the\n"+
 			"  active interactive user can be used to pick a profile for localhost requests.\n"+
 			"\n"+

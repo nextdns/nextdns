@@ -179,3 +179,32 @@ func TestProfiles_InterfaceWithoutAddressDoesNotMatch(t *testing.T) {
 		t.Errorf("Profiles.Get() = %q, want %q", got, "default")
 	}
 }
+
+func TestProfiles_UnavailableInterface(t *testing.T) {
+	const name = "ndtest-vpn0"
+	if _, err := net.InterfaceByName(name); err == nil {
+		t.Skipf("test requires %s to be absent", name)
+	}
+	var ps Profiles
+	rules := []string{"default", name + "=vpn"}
+	for _, rule := range rules {
+		if err := ps.Set(rule); err != nil {
+			t.Fatalf("Profiles.Set(%q): %v", rule, err)
+		}
+	}
+	if got := ps.Strings(); !reflect.DeepEqual(got, rules) {
+		t.Errorf("Profiles.Strings() = %q, want %q", got, rules)
+	}
+	if got := ps.Get(nil, net.ParseIP("192.0.2.1"), nil); got != "default" {
+		t.Errorf("Profiles.Get() = %q, want default", got)
+	}
+}
+
+func TestProfiles_InvalidCondition(t *testing.T) {
+	for _, rule := range []string{"=vpn", "@=vpn", "192.0.2.0/33=vpn", "2001:db8:::1=vpn"} {
+		var ps Profiles
+		if err := ps.Set(rule); err == nil {
+			t.Errorf("Profiles.Set(%q) succeeded, want error", rule)
+		}
+	}
+}

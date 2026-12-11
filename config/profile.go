@@ -49,16 +49,22 @@ func newConfig(v string) (profile, error) {
 		}
 	} else if mac, err := net.ParseMAC(cond); err == nil {
 		c.MAC = mac
-	} else if iface, _ := net.InterfaceByName(cond); iface != nil {
+	} else {
 		c.Iface = cond
+		iface, err := net.InterfaceByName(cond)
+		if err != nil {
+			if cond == "" || strings.ContainsAny(cond, "/:\x00\r\n") {
+				return profile{}, fmt.Errorf("%s: invalid condition format", cond)
+			}
+			// Keep the rule inactive until the config is loaded with the interface present.
+			return c, nil
+		}
 		addrs, _ := iface.Addrs()
 		for _, addr := range addrs {
 			if ipnet, ok := addr.(*net.IPNet); ok {
 				c.DestIPs = append(c.DestIPs, ipnet.IP)
 			}
 		}
-	} else {
-		return profile{}, fmt.Errorf("%s: invalid condition format or non-existent interface name", cond)
 	}
 	return c, nil
 }
