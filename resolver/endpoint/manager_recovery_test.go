@@ -5,7 +5,61 @@ import (
 	"errors"
 	"net/http"
 	"testing"
+	"testing/synctest"
+	"time"
 )
+
+func TestManager_ExpiredDiscoveryKeepsActiveEndpoint(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		active := &DOHEndpoint{Hostname: "primary", transport: &errTransport{}}
+		m := Manager{Providers: []Provider{StaticProvider{active}}}
+		if err := m.Test(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		m.Providers = []Provider{
+			ProviderFunc(func(ctx context.Context) ([]Endpoint, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}),
+			StaticProvider{&DNSEndpoint{Addr: "192.0.2.1:53"}},
+		}
+		m.EndpointTester = func(Endpoint) Tester {
+			t.Error("probed a fallback after the discovery deadline")
+			return func(context.Context, string) error { return nil }
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := m.Test(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Test() = %v, want deadline exceeded", err)
+		}
+		if m.activeEndpoint.Load().Endpoint != active {
+			t.Error("expired discovery replaced the active encrypted endpoint")
+		}
+	})
+}
+
+func TestManager_CancelledSuccessfulProbeKeepsActiveEndpoint(t *testing.T) {
+	active := &DOHEndpoint{Hostname: "primary", transport: &errTransport{}}
+	m := Manager{Providers: []Provider{StaticProvider{active}}}
+	if err := m.Test(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	m.Providers = []Provider{StaticProvider{&DNSEndpoint{Addr: "192.0.2.1:53"}}}
+	m.EndpointTester = func(Endpoint) Tester {
+		return func(context.Context, string) error {
+			cancel()
+			return nil
+		}
+	}
+	if err := m.Test(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("Test() = %v, want cancellation", err)
+	}
+	if m.activeEndpoint.Load().Endpoint != active {
+		t.Error("cancelled probe replaced the active encrypted endpoint")
+	}
+}
 
 func TestManager_ProbesRetainedEndpoint(t *testing.T) {
 	for _, custom := range []bool{false, true} {

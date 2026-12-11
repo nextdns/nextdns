@@ -143,6 +143,9 @@ func (m *Manager) testLocked(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Only notify if the new best transport is different from current.
 	if prev := m.activeEndpoint.Load(); prev == nil || !prev.Endpoint.Equal(ae.Endpoint) {
 		m.activeEndpoint.Store(ae)
@@ -167,8 +170,14 @@ func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, e
 	m.debug("Finding best endpoint")
 	var firstEndpoint Endpoint
 	for _, p := range m.Providers {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		m.debugf("Provider %s", p)
 		endpoints, err := p.GetEndpoints(ctx)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if err != nil {
 			m.debugf("Provider error: %s", err)
 			if isErrNetUnreachable(err) {
@@ -201,6 +210,9 @@ func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, e
 			probeCtx, cancel := context.WithTimeout(ctx, endpointProbeTimeout)
 			err = tester(probeCtx, TestDomain)
 			cancel()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			if err != nil {
 				// Do not leave failed probe connections idle in the pool. Busy
 				// connections remain protected by their HTTP/2 health checks.
