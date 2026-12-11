@@ -427,7 +427,7 @@ func TestServeUDP_TruncationTCPRetry(t *testing.T) {
 	}
 	defer tcp.Close()
 	go func() { _ = p.serveUDP(udp, make(chan struct{}, 10)) }()
-	go func() { _ = p.serveTCP(tcp, make(chan struct{}, 10)) }()
+	go func() { _ = p.serveTCP(tcp, make(chan struct{}, 10), make(chan struct{}, 1)) }()
 	for _, size := range []int{512, 1232, 8192} {
 		q := truncationQuery(t, size)
 		c, err := net.Dial("udp", udp.LocalAddr().String())
