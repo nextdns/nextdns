@@ -507,29 +507,30 @@ func run(args []string) error {
 	}
 	hasInterfaceRules := c.Profile.HasInterfaceRules()
 	if localhostMode || hasInterfaceRules {
-		p.OnInit = append(p.OnInit, func(ctx context.Context) {
-			var requestRetest func()
-			if localhostMode {
-				requestRetest = startEndpointRetests(ctx, func(ctx context.Context) {
-					if err := p.resolver.Manager.Test(ctx); err != nil && !errors.Is(err, context.Canceled) {
-						log.Errorf("Test after network change failed: %v", err)
-					}
-				})
+		// Keep one watcher across listener startup retries and restarts.
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var requestRetest func()
+		if localhostMode {
+			requestRetest = startEndpointRetests(ctx, func(ctx context.Context) {
+				if err := p.resolver.Manager.Test(ctx); err != nil && !errors.Is(err, context.Canceled) {
+					log.Errorf("Test after network change failed: %v", err)
+				}
+			})
+		}
+		go netstatus.Watch(ctx, func(change netstatus.Change, ifaces []netstatus.Interface) {
+			if hasInterfaceRules {
+				updated := c.Profile.WithInterfaces(ifaces)
+				profiles.Store(&updated)
 			}
-			netstatus.Watch(ctx, func(change netstatus.Change, ifaces []netstatus.Interface) {
-				if hasInterfaceRules {
-					updated := c.Profile.WithInterfaces(ifaces)
-					profiles.Store(&updated)
-				}
-				if requestRetest == nil || !change.Changed() {
-					return
-				}
-				log.Infof("Network change detected: %s", change)
-				// Recheck the endpoint and allow captive portal fallback on the new network.
-				startupUnix.Store(time.Now().UnixNano())
-				requestRetest()
-			}, func(err error) { log.Errorf("Check network interfaces: %v", err) })
-		})
+			if requestRetest == nil || !change.Changed() {
+				return
+			}
+			log.Infof("Network change detected: %s", change)
+			// Recheck the endpoint and allow captive portal fallback on the new network.
+			startupUnix.Store(time.Now().UnixNano())
+			requestRetest()
+		}, func(err error) { log.Errorf("Check network interfaces: %v", err) })
 	}
 
 	if err = service.Run("nextdns", p); err != nil {
