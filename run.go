@@ -156,6 +156,10 @@ func run(args []string) error {
 	if err := c.Validate(); err != nil {
 		return err
 	}
+	initial, err := initialProfiles(c.Profile, netstatus.Interfaces)
+	if err != nil {
+		return err
+	}
 
 	log, err := host.NewLogger("nextdns")
 	if err != nil {
@@ -350,7 +354,7 @@ func run(args []string) error {
 	p.resolver.DOH.MaxTTL = maxTTL
 
 	var profiles atomic.Pointer[config.Profiles]
-	profiles.Store(&c.Profile)
+	profiles.Store(&initial)
 	if len(c.Profile) == 0 || (len(c.Profile) == 1 && c.Profile.Get(nil, nil, nil) != "") {
 		// Optimize for no dynamic configuration.
 		profileID := c.Profile.Get(nil, nil, nil)
@@ -509,20 +513,26 @@ func run(args []string) error {
 	hasInterfaceRules := c.Profile.HasInterfaceRules()
 	if localhostMode || hasInterfaceRules {
 		p.OnInit = append(p.OnInit, func(ctx context.Context) {
+			var requestRetest func()
+			if localhostMode {
+				requestRetest = startEndpointRetests(ctx, func(ctx context.Context) {
+					if err := p.resolver.Manager.Test(ctx); err != nil && !errors.Is(err, context.Canceled) {
+						log.Errorf("Test after network change failed: %v", err)
+					}
+				})
+			}
 			netstatus.Watch(ctx, func(change netstatus.Change, ifaces []netstatus.Interface) {
 				if hasInterfaceRules {
 					updated := c.Profile.WithInterfaces(ifaces)
 					profiles.Store(&updated)
 				}
-				if !localhostMode || !change.Changed() {
+				if requestRetest == nil || !change.Changed() {
 					return
 				}
 				log.Infof("Network change detected: %s", change)
 				// Recheck the endpoint and allow captive portal fallback on the new network.
 				startupUnix.Store(time.Now().UnixNano())
-				if err := p.resolver.Manager.Test(ctx); err != nil && !errors.Is(err, context.Canceled) {
-					log.Errorf("Test after network change failed: %v", err)
-				}
+				requestRetest()
 			}, func(err error) { log.Errorf("Check network interfaces: %v", err) })
 		})
 	}
@@ -532,6 +542,43 @@ func run(args []string) error {
 		return err
 	}
 	return nil
+}
+
+func initialProfiles(rules config.Profiles, read func(string) ([]netstatus.Interface, error)) (config.Profiles, error) {
+	if !rules.HasInterfaceRules() {
+		return rules, nil
+	}
+	ifaces, err := read("")
+	if err != nil {
+		return nil, fmt.Errorf("load interfaces for profile rules: %w", err)
+	}
+	return rules.WithInterfaces(ifaces), nil
+}
+
+// Keep one pending retest while the worker probes endpoints on the current network.
+func startEndpointRetests(ctx context.Context, test func(context.Context)) func() {
+	requests := make(chan struct{}, 1)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-requests:
+				if ctx.Err() != nil {
+					return
+				}
+				probeCtx, cancel := context.WithTimeout(ctx, endpoint.DefaultBackgroundTestTimeout)
+				test(probeCtx)
+				cancel()
+			}
+		}
+	}()
+	return func() {
+		select {
+		case requests <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // isLocalhostMode returns true if listen is only listening for the local host.
