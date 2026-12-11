@@ -199,7 +199,7 @@ func TestProfiles_InterfaceWithoutAddressDoesNotMatch(t *testing.T) {
 }
 
 func TestProfiles_UnavailableInterface(t *testing.T) {
-	const name = "ndtest-vpn0"
+	const name = "ndtest.vpn.0.24"
 	var ps Profiles
 	rules := []string{"default", name + "=vpn"}
 	for _, rule := range rules {
@@ -216,7 +216,7 @@ func TestProfiles_UnavailableInterface(t *testing.T) {
 }
 
 func TestProfiles_InvalidCondition(t *testing.T) {
-	for _, rule := range []string{"=vpn", "@=vpn", "192.0.2.0/33=vpn", "192.0.2.0/bad=vpn", "2001:db8:::1=vpn", "2001:db8::zz=vpn", "Guest #2=vpn"} {
+	for _, rule := range []string{"=vpn", "@=vpn", "192.0.2.0/33=vpn", "192.0.2.0/bad=vpn", "192.0.2.256=vpn", "192.0.2.999/24=vpn", "2001:db8:::1=vpn", "2001:db8::zz=vpn", "Guest #2=vpn"} {
 		var ps Profiles
 		if err := ps.Set(rule); err == nil {
 			t.Errorf("Profiles.Set(%q) succeeded, want error", rule)
@@ -233,6 +233,11 @@ func TestProfiles_FirstInterfaceScan(t *testing.T) {
 	}
 	dest := net.ParseIP("2001:db8::1")
 	scanned := ps.WithInterfaces([]netstatus.Interface{{Name: "vpn0", Addrs: []net.Addr{&net.IPNet{IP: dest}}}})
+	for _, rules := range []Profiles{ps, scanned} {
+		if got := rules.Get(net.ParseIP("192.0.2.1"), nil, nil); got != "lan" {
+			t.Errorf("missing destination: got %q, want lan", got)
+		}
+	}
 	for _, tt := range []struct {
 		name, source, user, before string
 	}{

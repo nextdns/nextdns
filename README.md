@@ -31,6 +31,9 @@ interface rules and uses the next matching rule or the configured default. After
 a successful scan, interface rules participate in their configured order. If a
 later scan fails, NextDNS keeps using the last complete snapshot.
 
+On Windows, UDP queries use the other profile rules because the UDP listener
+does not supply the destination address needed for interface matching.
+
 ### OpenWrt IPv6 relay DNS
 
 With `setup-router` enabled, NextDNS replaces the IPv6 DNS servers advertised by

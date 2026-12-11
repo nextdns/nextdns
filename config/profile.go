@@ -58,8 +58,9 @@ func newConfig(v string) (profile, error) {
 		}
 		// Reject malformed address literals while allowing interface names such as
 		// "LAN: Office" to be configured before the interface exists.
-		addr, _, hasMask := strings.Cut(cond, "/")
-		if (hasMask && net.ParseIP(addr) != nil) || strings.Count(cond, ":") > 1 {
+		addr, _, _ := strings.Cut(cond, "/")
+		looksLikeIPv4 := strings.Count(addr, ".") == 3 && strings.Trim(addr, "0123456789.") == ""
+		if looksLikeIPv4 || strings.Count(cond, ":") > 1 {
 			return profile{}, fmt.Errorf("%s: invalid condition format", cond)
 		}
 		c.Iface = cond
