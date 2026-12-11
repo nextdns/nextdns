@@ -699,14 +699,14 @@ func setupClientReporting(p *proxySvc, r discovery.Resolver) {
 	}
 	deviceID = strings.ToUpper(deviceID)
 
-	p.resolver.DOH.ClientInfo = func(q query.Query) (ci resolver.ClientInfo) {
+	p.resolver.DOH.ClientInfo = func(q query.Query, profileID string) (ci resolver.ClientInfo) {
 		if !q.PeerIP.IsLoopback() {
 			// When acting as router, try to guess as much info as possible from
 			// LAN client.
 			ci.IP = q.PeerIP.String()
 			ci.Name = normalizeName(r.LookupAddr(q.PeerIP.String()))
 			if q.MAC != nil {
-				ci.ID = shortID(q.Profile, q.MAC)
+				ci.ID = shortID(profileID, q.MAC)
 				hex := q.MAC.String()
 				if len(hex) >= 8 {
 					// Only send the manufacturer part of the MAC.
@@ -723,7 +723,7 @@ func setupClientReporting(p *proxySvc, r discovery.Resolver) {
 				}
 			}
 			if ci.ID == "" {
-				ci.ID = shortID(q.Profile, q.PeerIP)
+				ci.ID = shortID(profileID, q.PeerIP)
 			}
 			return
 		}

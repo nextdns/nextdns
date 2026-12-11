@@ -11,7 +11,6 @@ import (
 )
 
 type Query struct {
-	Profile          string // Selected DoH profile, available to the client reporting callback.
 	ID               uint16
 	Class            Class
 	Type             Type
