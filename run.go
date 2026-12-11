@@ -156,11 +156,6 @@ func run(args []string) error {
 	if err := c.Validate(); err != nil {
 		return err
 	}
-	initial, err := initialProfiles(c.Profile, netstatus.Interfaces)
-	if err != nil {
-		return err
-	}
-
 	log, err := host.NewLogger("nextdns")
 	if err != nil {
 		log = host.NewConsoleLogger("nextdns")
@@ -354,7 +349,14 @@ func run(args []string) error {
 	p.resolver.DOH.MaxTTL = maxTTL
 
 	var profiles atomic.Pointer[config.Profiles]
-	profiles.Store(&initial)
+	profiles.Store(&c.Profile) // The watcher replaces the parsed rules with resolved copies.
+	hasInterfaceRules := c.Profile.HasInterfaceRules()
+	var upstream resolver.Resolver = p.resolver
+	if hasInterfaceRules {
+		upstream = proxy.ReadyResolver{Resolver: p.resolver, Ready: func(q query.Query) bool {
+			return profiles.Load() != &c.Profile || !c.Profile.NeedsInterfaces(q.PeerIP, q.LocalIP, q.MAC)
+		}}
+	}
 	if len(c.Profile) == 0 || (len(c.Profile) == 1 && c.Profile.Get(nil, nil, nil) != "") {
 		// Optimize for no dynamic configuration.
 		profileID := c.Profile.Get(nil, nil, nil)
@@ -376,7 +378,7 @@ func run(args []string) error {
 
 	p.Proxy = proxy.Proxy{
 		Addrs:               c.Listens,
-		Upstream:            p.resolver,
+		Upstream:            upstream,
 		BogusPriv:           c.BogusPriv,
 		Timeout:             c.Timeout,
 		MaxInflightRequests: c.MaxInflightRequests,
@@ -447,7 +449,7 @@ func run(args []string) error {
 		// Append default doh server at the end of the forwarder list as a catch all.
 		fwd := make(config.Forwarders, 0, len(c.Forwarders)+1)
 		fwd = append(fwd, c.Forwarders...)
-		fwd = append(fwd, config.Resolver{Resolver: p.resolver})
+		fwd = append(fwd, config.Resolver{Resolver: upstream})
 		for i := range fwd {
 			if r, ok := fwd[i].Resolver.(*resolver.DNS); ok {
 				r.MaxInflightRequests = c.MaxInflightUpstreamRequests
@@ -510,7 +512,6 @@ func run(args []string) error {
 	p.ErrorLog = func(err error) {
 		log.Error(err)
 	}
-	hasInterfaceRules := c.Profile.HasInterfaceRules()
 	if localhostMode || hasInterfaceRules {
 		p.OnInit = append(p.OnInit, func(ctx context.Context) {
 			var requestRetest func()
@@ -542,17 +543,6 @@ func run(args []string) error {
 		return err
 	}
 	return nil
-}
-
-func initialProfiles(rules config.Profiles, read func(string) ([]netstatus.Interface, error)) (config.Profiles, error) {
-	if !rules.HasInterfaceRules() {
-		return rules, nil
-	}
-	ifaces, err := read("")
-	if err != nil {
-		return nil, fmt.Errorf("load interfaces for profile rules: %w", err)
-	}
-	return rules.WithInterfaces(ifaces), nil
 }
 
 // Keep one pending retest while the worker probes endpoints on the current network.

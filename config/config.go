@@ -126,6 +126,7 @@ func (c *Config) flagSet(cmd string) flagSet {
 			"* eth0=c2ke6y: An interface name can be used to restrict a profile\n"+
 			"  to all hosts behind this interface. Addresses are refreshed on network changes.\n"+
 			"  If the interface is unavailable, the rule matches no queries.\n"+
+			"  Until the first scan succeeds, queries that need it receive SERVFAIL.\n"+
 			"* @alice=c2ke6y: On macOS, Windows and Linux (systemd-logind), the\n"+
 			"  active interactive user can be used to pick a profile for localhost requests.\n"+
 			"\n"+

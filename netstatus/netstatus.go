@@ -78,18 +78,14 @@ type Interface struct {
 	Addrs []net.Addr
 }
 
-// Interfaces reads the named interface, or all interfaces if name is empty.
-// An absent name yields an empty snapshot. An incomplete read returns an error.
-func Interfaces(name string) ([]Interface, error) {
+// readInterfaces returns a complete snapshot, or an error if any read fails.
+func readInterfaces() ([]Interface, error) {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return nil, fmt.Errorf("list interfaces: %w", err)
 	}
-	snapshot := make([]Interface, 0)
+	snapshot := make([]Interface, 0, len(ifaces))
 	for _, iface := range ifaces {
-		if name != "" && iface.Name != name {
-			continue
-		}
 		addrs, err := iface.Addrs()
 		if err != nil {
 			return nil, fmt.Errorf("read addresses for %s: %w", iface.Name, err)
@@ -113,13 +109,13 @@ func startChecker(ctx context.Context) {
 func Watch(ctx context.Context, update func(Change, []Interface), onError func(error)) {
 	tick := time.NewTicker(10 * time.Second)
 	defer tick.Stop()
-	watch(ctx, tick.C, Interfaces, update, onError)
+	watch(ctx, tick.C, readInterfaces, update, onError)
 }
 
-func watch(ctx context.Context, ticks <-chan time.Time, read func(string) ([]Interface, error), update func(Change, []Interface), onError func(error)) {
+func watch(ctx context.Context, ticks <-chan time.Time, read func() ([]Interface, error), update func(Change, []Interface), onError func(error)) {
 	var prev []Interface
 	for ctx.Err() == nil {
-		current, err := read("")
+		current, err := read()
 		if ctx.Err() != nil {
 			return
 		}

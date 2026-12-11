@@ -2,15 +2,12 @@ package main
 
 import (
 	"context"
-	"errors"
-	"net"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/nextdns/nextdns/config"
-	"github.com/nextdns/nextdns/netstatus"
 	"github.com/nextdns/nextdns/resolver/endpoint"
 )
 
@@ -31,34 +28,6 @@ func Test_isLocalhostMode(t *testing.T) {
 				t.Errorf("isLocalhostMode() = %v, want %v", got, tt.want)
 			}
 		})
-	}
-}
-
-func TestInitialProfiles(t *testing.T) {
-	var rules config.Profiles
-	for _, rule := range []string{"default", "lan0=lan", "vpn0=vpn"} {
-		if err := rules.Set(rule); err != nil {
-			t.Fatal(err)
-		}
-	}
-	ip := net.ParseIP("192.0.2.1")
-	// The address moved between interfaces after the rules were parsed.
-	rules = rules.WithInterfaces([]netstatus.Interface{{Name: "lan0", Addrs: []net.Addr{&net.IPNet{IP: ip}}}})
-	calls := 0
-	initial, err := initialProfiles(rules, func(name string) ([]netstatus.Interface, error) {
-		calls++
-		if name != "" {
-			t.Fatalf("expected a full interface snapshot, got a read for %q", name)
-		}
-		return []netstatus.Interface{{Name: "vpn0", Addrs: []net.Addr{&net.IPNet{IP: ip}}}}, nil
-	})
-	if err != nil || calls != 1 || initial.Get(nil, ip, nil) != "vpn" {
-		t.Fatalf("initial profiles = %v, reads = %d, error = %v", initial, calls, err)
-	}
-	wantErr := errors.New("address enumeration failed")
-	initial, err = initialProfiles(rules, func(string) ([]netstatus.Interface, error) { return nil, wantErr })
-	if initial != nil || !errors.Is(err, wantErr) {
-		t.Fatalf("failed snapshot returned profiles %v, error %v", initial, err)
 	}
 }
 

@@ -21,7 +21,7 @@ type profile struct {
 }
 
 // newConfig parses a configuration id with an optional condition.
-func newConfig(v string, interfaces func(string) ([]netstatus.Interface, error)) (profile, error) {
+func newConfig(v string) (profile, error) {
 	before, after, ok := strings.Cut(v, "=")
 	if !ok {
 		return profile{ID: v}, nil
@@ -56,15 +56,13 @@ func newConfig(v string, interfaces func(string) ([]netstatus.Interface, error))
 		if cond == "" || strings.Contains(cond, " #") || strings.ContainsAny(cond, "\x00\r\n") {
 			return profile{}, fmt.Errorf("%q: invalid interface condition", cond)
 		}
-		ifaces, err := interfaces(cond)
-		if err != nil {
-			return profile{}, err
-		}
-		if len(ifaces) == 0 && strings.ContainsAny(cond, "/:") {
+		// Reject malformed address literals while allowing interface names such as
+		// "LAN: Office" to be configured before the interface exists.
+		addr, _, hasMask := strings.Cut(cond, "/")
+		if (hasMask && net.ParseIP(addr) != nil) || strings.Count(cond, ":") > 1 {
 			return profile{}, fmt.Errorf("%s: invalid condition format", cond)
 		}
 		c.Iface = cond
-		c.setInterfaceIPs(ifaces)
 	}
 	return c, nil
 }
@@ -176,6 +174,23 @@ func (ps Profiles) HasInterfaceRules() bool {
 	return slices.ContainsFunc(ps, func(p profile) bool { return p.Iface != "" })
 }
 
+// NeedsInterfaces reports whether an interface rule could affect this query.
+// An earlier source or MAC match is conclusive even before addresses are known.
+func (ps Profiles) NeedsInterfaces(sourceIP, destIP net.IP, mac net.HardwareAddr) bool {
+	if destIP == nil {
+		return false
+	}
+	for _, p := range ps {
+		if p.Iface != "" {
+			return true
+		}
+		if !p.isDefault() && p.Match(sourceIP, destIP, mac, "") {
+			return false
+		}
+	}
+	return false
+}
+
 // WithInterfaces returns a copy with interface rules matched against the snapshot.
 func (ps Profiles) WithInterfaces(ifaces []netstatus.Interface) Profiles {
 	updated := slices.Clone(ps)
@@ -214,7 +229,7 @@ func (ps *Profiles) Strings() []string {
 
 // Set is the method to set the flag value, part of the flag.Value interface.
 func (ps *Profiles) Set(value string) error {
-	p, err := newConfig(value, netstatus.Interfaces)
+	p, err := newConfig(value)
 	if err != nil {
 		return err
 	}

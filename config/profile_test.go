@@ -1,7 +1,6 @@
 package config
 
 import (
-	"errors"
 	"net"
 	"reflect"
 	"testing"
@@ -151,12 +150,25 @@ func TestProfiles_Set_ReplacesUserRule(t *testing.T) {
 func TestProfiles_InterfaceRuleRoundTrip(t *testing.T) {
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		t.Fatalf("net.Interfaces() = Err %v", err)
+		t.Fatal(err)
 	}
 	var name string
+	var ip net.IP
 	for _, iface := range ifaces {
-		if addrs, _ := iface.Addrs(); iface.Flags&net.FlagLoopback != 0 && len(addrs) > 0 {
-			name = iface.Name
+		if iface.Flags&net.FlagLoopback == 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, addr := range addrs {
+			if network, ok := addr.(*net.IPNet); ok {
+				name, ip = iface.Name, network.IP
+				break
+			}
+		}
+		if name != "" {
 			break
 		}
 	}
@@ -174,6 +186,9 @@ func TestProfiles_InterfaceRuleRoundTrip(t *testing.T) {
 	if got := ps.Strings(); !reflect.DeepEqual(got, want) {
 		t.Errorf("Profiles.Strings() = %q, want %q", got, want)
 	}
+	if got := ps.Get(nil, ip, nil); got != "default" {
+		t.Errorf("parsing resolved the interface before the first snapshot: got profile %q", got)
+	}
 }
 
 func TestProfiles_InterfaceWithoutAddressDoesNotMatch(t *testing.T) {
@@ -185,9 +200,6 @@ func TestProfiles_InterfaceWithoutAddressDoesNotMatch(t *testing.T) {
 
 func TestProfiles_UnavailableInterface(t *testing.T) {
 	const name = "ndtest-vpn0"
-	if _, err := net.InterfaceByName(name); err == nil {
-		t.Skipf("test requires %s to be absent", name)
-	}
 	var ps Profiles
 	rules := []string{"default", name + "=vpn"}
 	for _, rule := range rules {
@@ -204,7 +216,7 @@ func TestProfiles_UnavailableInterface(t *testing.T) {
 }
 
 func TestProfiles_InvalidCondition(t *testing.T) {
-	for _, rule := range []string{"=vpn", "@=vpn", "192.0.2.0/33=vpn", "2001:db8:::1=vpn", "Guest #2=vpn"} {
+	for _, rule := range []string{"=vpn", "@=vpn", "192.0.2.0/33=vpn", "192.0.2.0/bad=vpn", "2001:db8:::1=vpn", "2001:db8::zz=vpn", "Guest #2=vpn"} {
 		var ps Profiles
 		if err := ps.Set(rule); err == nil {
 			t.Errorf("Profiles.Set(%q) succeeded, want error", rule)
@@ -212,11 +224,32 @@ func TestProfiles_InvalidCondition(t *testing.T) {
 	}
 }
 
-func TestInterfaceProfileLookupError(t *testing.T) {
-	want := errors.New("list interfaces: too many open files")
-	_, err := newConfig("tun0=vpn", func(string) ([]netstatus.Interface, error) { return nil, want })
-	if !errors.Is(err, want) {
-		t.Errorf("newConfig error = %v, want %v", err, want)
+func TestProfiles_NeedsInterfaces(t *testing.T) {
+	var ps Profiles
+	for _, rule := range []string{"default", "192.0.2.1=first", "00:11:22:33:44:55=second", "tun0=vpn", "192.0.2.2=last"} {
+		if err := ps.Set(rule); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dest := net.ParseIP("2001:db8::1")
+	mac, _ := net.ParseMAC("00:11:22:33:44:55")
+	for _, tt := range []struct {
+		name     string
+		src, dst net.IP
+		mac      net.HardwareAddr
+		want     bool
+	}{
+		{"earlier IP", net.ParseIP("192.0.2.1"), dest, nil, false},
+		{"earlier MAC", nil, dest, mac, false},
+		{"later IP", net.ParseIP("192.0.2.2"), dest, nil, true},
+		{"default", nil, dest, nil, true},
+		{"no destination", nil, nil, nil, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ps.NeedsInterfaces(tt.src, tt.dst, tt.mac); got != tt.want {
+				t.Errorf("NeedsInterfaces() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 

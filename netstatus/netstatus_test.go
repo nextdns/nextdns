@@ -163,7 +163,7 @@ func TestWatchRetriesIncompleteSnapshots(t *testing.T) {
 	}{{nil, wantErr}, {old, nil}, {nil, wantErr}, {old, nil}, {updated, nil}, {[]Interface{}, nil}}
 	var changes []Change
 	var failures int
-	watch(ctx, ticks, func(string) ([]Interface, error) {
+	watch(ctx, ticks, func() ([]Interface, error) {
 		if len(reads) == 0 {
 			t.Fatal("unexpected extra poll")
 		}
