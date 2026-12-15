@@ -74,14 +74,28 @@ func (r *DOH) resolve(ctx context.Context, q query.Query, buf []byte, rt http.Ro
 		now = time.Now()
 		k := cacheKey{url, q.Class, q.Type, q.Name}
 		if v, found := r.Cache.Get(k.Hash()); found && v != nil && k.ValidateQuestion(v.msg) {
-			var minTTL uint32
-			n, minTTL = v.AdjustedResponse(buf, q.ID, r.CacheMaxAge, r.MaxTTL, now)
-			i.Transport = v.trans
-			i.FromCache = true
-			// Use cached entry if TTL is in the future and isn't older than
-			// the configuration last change.
-			if minTTL > 0 && r.lastMod(url).Before(v.time) {
-				return n, i, nil
+			// Do not use a cached entry older than the configuration last
+			// change, even if the upstream fails.
+			if r.lastMod(url).Before(v.time) {
+				// Use cached entry if TTL is in the future.
+				if cachedLen, minTTL := v.AdjustedResponse(buf, q.ID, r.CacheMaxAge, r.MaxTTL, now); minTTL > 0 {
+					i.Transport = v.trans
+					i.FromCache = true
+					return cachedLen, i, nil
+				}
+				if now.Sub(v.time) <= maxStaleAge {
+					// Fallback on the expired entry if the upstream fails.
+					defer func() {
+						if err == nil {
+							return
+						}
+						if staleLen := v.staleResponse(buf, q.ID, r.MaxTTL); staleLen > 0 {
+							n = staleLen
+							i.Transport = v.trans
+							i.FromCache = true
+						}
+					}()
+				}
 			}
 		}
 	}

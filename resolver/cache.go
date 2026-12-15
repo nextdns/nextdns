@@ -80,6 +80,31 @@ func (v cacheValue) AdjustedResponse(buf []byte, id uint16, maxAge, maxTTL uint3
 	return n, minTTL
 }
 
+const (
+	// staleTTL is the maximum TTL in seconds of the records of an expired
+	// response, as recommended by RFC 8767, section 4.
+	staleTTL = 30
+
+	// maxStaleAge is the age after which an expired response is not used
+	// anymore. RFC 8767, section 5 suggests 1 to 3 days.
+	maxStaleAge = 3 * 24 * time.Hour
+)
+
+// staleResponse writes the cached response to buf regardless of its expiration,
+// to be used when the upstream failed. The returned n is 0 if the response must
+// not be reused: its TTL was 0, or it has no record, like most error responses.
+func (v cacheValue) staleResponse(buf []byte, id uint16, maxTTL uint32) int {
+	if maxTTL == 0 || maxTTL > staleTTL {
+		maxTTL = staleTTL
+	}
+	// Ignore the age of the response to avoid handing out a TTL of 0.
+	n, minTTL := v.AdjustedResponse(buf, id, 0, maxTTL, v.time)
+	if minTTL == 0 {
+		return 0
+	}
+	return n
+}
+
 func updateTTL(msg []byte, age uint32, maxAge, maxTTL uint32) (minTTL uint32) {
 	if len(msg) < 12 {
 		return 0

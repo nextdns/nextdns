@@ -39,11 +39,21 @@ func (r DNS53) resolve(ctx context.Context, q query.Query, buf []byte, addr stri
 		now = time.Now()
 		k := cacheKey{"", q.Class, q.Type, q.Name}
 		if v, found := r.Cache.Get(k.Hash()); found && v != nil && k.ValidateQuestion(v.msg) {
-			var minTTL uint32
-			n, minTTL = v.AdjustedResponse(buf, q.ID, r.CacheMaxAge, r.MaxTTL, now)
-			i.FromCache = true
-			if minTTL > 0 {
-				return n, i, nil
+			if cachedLen, minTTL := v.AdjustedResponse(buf, q.ID, r.CacheMaxAge, r.MaxTTL, now); minTTL > 0 {
+				i.FromCache = true
+				return cachedLen, i, nil
+			}
+			if now.Sub(v.time) <= maxStaleAge {
+				// Fallback on the expired entry if the upstream fails.
+				defer func() {
+					if err == nil {
+						return
+					}
+					if staleLen := v.staleResponse(buf, q.ID, r.MaxTTL); staleLen > 0 {
+						n = staleLen
+						i.FromCache = true
+					}
+				}()
 			}
 		}
 	}

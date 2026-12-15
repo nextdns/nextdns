@@ -21,7 +21,8 @@ type Resolver interface {
 	//
 	// When caching is enabled, a cached response is returned if a valid entry
 	// is found in the cache for q. In case of err with cache enabled, an
-	// expired fallback entry may be stored in buf. In such case, n is > 0.
+	// expired fallback entry may be stored in buf. In such case, n is > 0 and
+	// i.FromCache is true.
 	Resolve(ctx context.Context, q query.Query, buf []byte) (n int, i ResolveInfo, err error)
 }
 

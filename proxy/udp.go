@@ -129,7 +129,7 @@ func (p Proxy) serveUDP(l net.PacketConn, inflightRequests chan struct{}) error 
 				return
 			}
 			rsize, ri, err = p.resolve(context.Background(), p.Timeout, q, rbuf)
-			if err != nil || rsize <= 0 || rsize > maxTCPSize {
+			if !hasResponse(rsize, ri, err) {
 				rsize = replyRCode(dnsmessage.RCodeServerFailure, q, rbuf)
 			}
 			if rsize > maxUDPSize && (rsize > int(q.MsgSize) || rsize > maxDNS0Size) {
