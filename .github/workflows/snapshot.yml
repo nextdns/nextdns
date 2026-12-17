@@ -8,6 +8,8 @@ concurrency:
 
 jobs:
   build:
+    permissions:
+      contents: read
     name: Build
     strategy:
       matrix:
@@ -47,6 +49,8 @@ jobs:
           args: release --split --snapshot --clean
 
   release:
+    permissions:
+      contents: read
     name: Release
     needs: build
     runs-on: ubuntu-latest

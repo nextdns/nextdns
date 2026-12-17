@@ -7,6 +7,8 @@ on:
 
 jobs:
   reconcile:
+    permissions:
+      contents: read
     if: github.repository == 'nextdns/nextdns'
     name: Reconcile ${{ matrix.target_branch }}
     runs-on: ubuntu-latest
