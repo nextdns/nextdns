@@ -57,16 +57,49 @@ func TestManager_DiscoveryTimeoutTriesLaterProviders(t *testing.T) {
 	}
 }
 
+func probeCandidates() (discovered, anycast StaticProvider, system *DNSEndpoint) {
+	discovered = StaticProvider{
+		&DOHEndpoint{Hostname: "unicast1"}, &DOHEndpoint{Hostname: "unicast2"},
+		&DOHEndpoint{Hostname: "unicast3"}, &DOHEndpoint{Hostname: "unicast4"},
+		&DOHEndpoint{Hostname: "unicast5"}, &DOHEndpoint{Hostname: "unicast6"},
+	}
+	anycast = StaticProvider{&DOHEndpoint{Hostname: "anycast1"}, &DOHEndpoint{Hostname: "anycast2"}}
+	return discovered, anycast, &DNSEndpoint{Addr: "192.0.2.1:53"}
+}
+
+func TestManager_SlowPreferredDoHBeforePlainDNS(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		discovered, anycast, system := probeCandidates()
+		m := Manager{
+			Providers: []Provider{discovered, anycast, StaticProvider{system}},
+			EndpointTester: func(e Endpoint) Tester {
+				return func(ctx context.Context, _ string) error {
+					if e == system {
+						return nil
+					}
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(4 * time.Second):
+						return nil
+					}
+				}
+			},
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), DefaultBackgroundTestTimeout)
+		defer cancel()
+		if err := m.Test(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := m.activeEndpoint.Load().Endpoint; got != discovered[0] {
+			t.Errorf("selected %v, want %v", got, discovered[0])
+		}
+	})
+}
+
 func TestManager_StalledProbesLeaveTimeForFallback(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		discovered := StaticProvider{
-			&DOHEndpoint{Hostname: "unicast1"}, &DOHEndpoint{Hostname: "unicast2"},
-			&DOHEndpoint{Hostname: "unicast3"}, &DOHEndpoint{Hostname: "unicast4"},
-		}
-		anycast := StaticProvider{
-			&DOHEndpoint{Hostname: "anycast1"}, &DOHEndpoint{Hostname: "anycast2"},
-		}
-		system := &DNSEndpoint{Addr: "192.0.2.1:53"}
+		discovered, anycast, system := probeCandidates()
 		var tried []Endpoint
 		m := Manager{
 			Providers: []Provider{discovered, anycast, StaticProvider{system}},

@@ -198,9 +198,6 @@ func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, e
 			// Probe the retained transport that queries will actually use.
 			e = ae.Endpoint
 			m.debugf("Testing endpoint %s", e)
-			if firstEndpoint == nil {
-				firstEndpoint = e
-			}
 			var tester func(ctx context.Context, testDomain string) error
 			if m.EndpointTester != nil {
 				if t := m.EndpointTester(e); t != nil {
@@ -211,7 +208,11 @@ func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, e
 				tester = endpointTester(e)
 			}
 			timeout := endpointProbeTimeout
-			if deadline, ok := ctx.Deadline(); ok {
+			if firstEndpoint == nil {
+				// Give the preferred endpoint a full probe before shortening
+				// later attempts to make room for fallback.
+				firstEndpoint = e
+			} else if deadline, ok := ctx.Deadline(); ok {
 				// Share the remaining time among this provider's untested
 				// endpoints and the providers we still need to try.
 				laterProviders := len(m.Providers) - i - 1
