@@ -368,7 +368,7 @@ jobs:
           sed -i 's/^PKG_HASH:=.*/PKG_HASH:=${{ env.OPENWRT_HASH }}/' net/nextdns/Makefile
 
       - name: Create pull request towards OpenWRT
-        uses: peter-evans/create-pull-request@v8
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
         with:
           token: ${{ secrets.RELEASE_GH_TOKEN }}
           commit-message: |
