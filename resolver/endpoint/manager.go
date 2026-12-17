@@ -245,7 +245,10 @@ func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, e
 			return ae, nil
 		}
 	}
-	// Fallback to first endpoint with short
+	if firstEndpoint == nil {
+		return nil, errors.New("no endpoints returned by providers")
+	}
+	// Fall back to the first endpoint with a short retest interval.
 	m.debugf("Falling back to first endpoint %s", firstEndpoint)
 	ae := m.newActiveEndpointLocked(firstEndpoint)
 	ae.testInterval = minTestIntervalFailed

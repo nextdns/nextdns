@@ -128,6 +128,30 @@ func TestManager_StalledProbesLeaveTimeForFallback(t *testing.T) {
 	})
 }
 
+func TestManager_EmptyDiscoveryKeepsInitEndpoint(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := Manager{
+			InitEndpoint: &DOHEndpoint{Hostname: "initial"},
+			Providers: []Provider{ProviderFunc(func(ctx context.Context) ([]Endpoint, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			})},
+		}
+		active, err := m.getActiveEndpoint(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), DefaultBackgroundTestTimeout)
+		defer cancel()
+		if err := m.Test(ctx); err == nil {
+			t.Error("expected an error when discovery returned no endpoints")
+		}
+		if m.activeEndpoint.Load() != active {
+			t.Error("failed discovery replaced the initial endpoint")
+		}
+	})
+}
+
 func TestManager_ExpiredDiscoveryKeepsActiveEndpoint(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		active := &DOHEndpoint{Hostname: "primary", transport: &errTransport{}}
