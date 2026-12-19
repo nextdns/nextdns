@@ -228,7 +228,7 @@ func probeBatchSize(ctx context.Context, endpoints []Endpoint, laterProviders in
 	return max(1, n)
 }
 
-func (m *Manager) probeLocked(ctx context.Context, endpoints []Endpoint) (*activeEnpoint, error) {
+func (m *Manager) probeLocked(ctx context.Context, endpoints []Endpoint) (selected *activeEnpoint, err error) {
 	type probe struct {
 		active *activeEnpoint
 		result chan error
@@ -240,7 +240,8 @@ func (m *Manager) probeLocked(ctx context.Context, endpoints []Endpoint) (*activ
 		// Join speculative probes and release their unused connections.
 		for _, p := range probes {
 			<-p.result
-			if doh, ok := p.active.Endpoint.(*DOHEndpoint); ok && p.active != m.activeEndpoint.Load() {
+			doh, ok := p.active.Endpoint.(*DOHEndpoint)
+			if ok && p.active != m.activeEndpoint.Load() && (selected == nil || doh != selected.Endpoint) {
 				doh.closeTransport()
 			}
 		}

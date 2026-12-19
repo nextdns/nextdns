@@ -70,6 +70,9 @@ func probeCandidates() (discovered, anycast StaticProvider, system *DNSEndpoint)
 func TestManager_SlowPreferredDoHBeforePlainDNS(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		discovered, anycast, system := probeCandidates()
+		preferred := &closeTrackingTransport{RoundTripper: &errTransport{}}
+		discovered[0].(*DOHEndpoint).transport = preferred
+		discovered[2] = discovered[0]
 		unused := &closeTrackingTransport{RoundTripper: &errTransport{}}
 		discovered[1].(*DOHEndpoint).transport = unused
 		m := Manager{
@@ -98,6 +101,9 @@ func TestManager_SlowPreferredDoHBeforePlainDNS(t *testing.T) {
 		}
 		if unused.closes != 1 {
 			t.Errorf("unused probe idle cleanup calls = %d, want 1", unused.closes)
+		}
+		if preferred.closes != 0 {
+			t.Error("cleanup closed the selected transport through a duplicate candidate")
 		}
 	})
 }
