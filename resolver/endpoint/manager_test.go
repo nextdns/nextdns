@@ -416,10 +416,11 @@ func TestActiveEndpoint_Test_ClearsTestingWhenManagerBlocked(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	m.Manager.mu.Unlock()
 
-	if !ae.setTesting(true, false) {
+	ae.mu.RLock()
+	defer ae.mu.RUnlock()
+	if ae.testing {
 		t.Fatal("testing flag is still set after background test timeout")
 	}
-	ae.setTesting(false, false)
 }
 
 func TestActiveEndpoint_UpstreamBusyDoesNotAffectHealth(t *testing.T) {

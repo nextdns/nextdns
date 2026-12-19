@@ -65,8 +65,8 @@ type Manager struct {
 	// GetMinTestInterval returns 0 or is unset, MinTestInterval is used.
 	GetMinTestInterval func(e Endpoint) time.Duration
 
-	// TestEndpoint specifies a custom tester for e. If not defined or nil
-	// returned, Test is called on e.
+	// EndpointTester provides a custom tester for e. If nil or returning nil,
+	// the default probe is used. DoH testers may run concurrently.
 	EndpointTester func(e Endpoint) Tester
 
 	// OnChange is called whenever the active endpoint changes.
@@ -163,7 +163,7 @@ func (m *Manager) testLocked(ctx context.Context) error {
 	return nil
 }
 
-// findBestEndpoint test endpoints in order and return the first healthy one. If
+// findBestEndpointLocked selects the first healthy endpoint in provider order. If
 // no endpoint is healthy, the first available endpoint is returned, regardless
 // of its health.
 func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, error) {
@@ -192,57 +192,16 @@ func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, e
 			}
 			continue
 		}
-		for j, e := range endpoints {
-			ae := m.newActiveEndpointLocked(e)
-			// Discovery may return a fresh object equal to the active endpoint.
-			// Probe the retained transport that queries will actually use.
-			e = ae.Endpoint
-			m.debugf("Testing endpoint %s", e)
-			var tester func(ctx context.Context, testDomain string) error
-			if m.EndpointTester != nil {
-				if t := m.EndpointTester(e); t != nil {
-					tester = t
-				}
+		if firstEndpoint == nil && len(endpoints) > 0 {
+			firstEndpoint = endpoints[0]
+		}
+		for len(endpoints) > 0 {
+			n := probeBatchSize(ctx, endpoints, len(m.Providers)-i-1)
+			ae, err := m.probeLocked(ctx, endpoints[:n])
+			if err != nil || ae != nil {
+				return ae, err
 			}
-			if tester == nil {
-				tester = endpointTester(e)
-			}
-			timeout := endpointProbeTimeout
-			if firstEndpoint == nil {
-				// Give the preferred endpoint a full probe before shortening
-				// later attempts to make room for fallback.
-				firstEndpoint = e
-			} else if deadline, ok := ctx.Deadline(); ok {
-				// Share the remaining time among this provider's untested
-				// endpoints and the providers we still need to try.
-				laterProviders := len(m.Providers) - i - 1
-				remaining := len(endpoints) - j + laterProviders
-				timeout = min(timeout, time.Until(deadline)/time.Duration(remaining))
-			}
-			probeCtx, cancel := context.WithTimeout(ctx, timeout)
-			err = tester(probeCtx, TestDomain)
-			cancel()
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
-			}
-			if err != nil {
-				// Do not leave failed probe connections idle in the pool. Busy
-				// connections remain protected by their HTTP/2 health checks.
-				if doh, ok := e.(*DOHEndpoint); ok {
-					doh.closeTransport()
-				}
-				m.debugf("Endpoint err %s", err)
-				if isErrNetUnreachable(err) {
-					// Do not report network unreachable errors, bubble them up.
-					return nil, err
-				}
-				if m.OnError != nil {
-					m.OnError(e, err)
-				}
-				continue
-			}
-			m.debugf("Endpoint selected %s", e)
-			return ae, nil
+			endpoints = endpoints[n:]
 		}
 	}
 	if firstEndpoint == nil {
@@ -251,8 +210,87 @@ func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, e
 	// Fall back to the first endpoint with a short retest interval.
 	m.debugf("Falling back to first endpoint %s", firstEndpoint)
 	ae := m.newActiveEndpointLocked(firstEndpoint)
-	ae.testInterval = minTestIntervalFailed
+	ae.recordTest(true)
 	return ae, nil
+}
+
+// Keep probes serial when they fit. Otherwise overlap up to three DoH
+// probes so each gets its normal timeout without racing plaintext fallback.
+func probeBatchSize(ctx context.Context, endpoints []Endpoint, laterProviders int) int {
+	deadline, ok := ctx.Deadline()
+	if !ok || time.Until(deadline) > time.Duration(len(endpoints)+laterProviders)*endpointProbeTimeout {
+		return 1
+	}
+	n := 0
+	for n < min(3, len(endpoints)) && endpoints[n].Protocol() == ProtocolDOH {
+		n++
+	}
+	return max(1, n)
+}
+
+func (m *Manager) probeLocked(ctx context.Context, endpoints []Endpoint) (*activeEnpoint, error) {
+	type probe struct {
+		active *activeEnpoint
+		result chan error
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, endpointProbeTimeout)
+	probes := make([]probe, 0, len(endpoints))
+	defer func() {
+		cancel()
+		// Join speculative probes and release their unused connections.
+		for _, p := range probes {
+			<-p.result
+			if doh, ok := p.active.Endpoint.(*DOHEndpoint); ok && p.active != m.activeEndpoint.Load() {
+				doh.closeTransport()
+			}
+		}
+	}()
+	for _, candidate := range endpoints {
+		// Probe the retained transport that queries will actually use.
+		ae := m.newActiveEndpointLocked(candidate)
+		m.debugf("Testing endpoint %s", ae.Endpoint)
+		var tester Tester
+		if m.EndpointTester != nil {
+			tester = m.EndpointTester(ae.Endpoint)
+		}
+		if tester == nil {
+			tester = endpointTester(ae.Endpoint)
+		}
+		result := make(chan error, 1)
+		probes = append(probes, probe{ae, result})
+		if len(endpoints) == 1 {
+			result <- tester(probeCtx, TestDomain)
+		} else {
+			go func() { result <- tester(probeCtx, TestDomain) }()
+		}
+	}
+
+	// Consume results in preference order, regardless of completion order.
+	for len(probes) > 0 {
+		p := probes[0]
+		probes = probes[1:]
+		err := <-p.result
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		e := p.active.Endpoint
+		if err == nil {
+			m.debugf("Endpoint selected %s", e)
+			p.active.recordTest(false)
+			return p.active, nil
+		}
+		if doh, ok := e.(*DOHEndpoint); ok {
+			doh.closeTransport()
+		}
+		m.debugf("Endpoint err %s", err)
+		if isErrNetUnreachable(err) {
+			return nil, err
+		}
+		if m.OnError != nil {
+			m.OnError(e, err)
+		}
+	}
+	return nil, nil
 }
 
 func isErrNetUnreachable(err error) bool {
@@ -369,6 +407,7 @@ type activeEnpoint struct {
 	lastTest     time.Time
 	testInterval time.Duration
 	testing      bool
+	retry        bool
 
 	consecutiveErrors uint32
 }
@@ -392,10 +431,14 @@ func (e *activeEnpoint) shouldTest() bool {
 }
 
 func (e *activeEnpoint) testTimeExceededLocked() bool {
-	if e.manager.testNow != nil {
-		return e.manager.testNow().Sub(e.lastTest) > e.testInterval
+	interval := e.testInterval
+	if e.retry {
+		interval = min(interval, minTestIntervalFailed)
 	}
-	return time.Since(e.lastTest) > e.testInterval
+	if e.manager.testNow != nil {
+		return e.manager.testNow().Sub(e.lastTest) > interval
+	}
+	return time.Since(e.lastTest) > interval
 }
 
 func (e *activeEnpoint) resetLastTestLocked() {
@@ -406,30 +449,33 @@ func (e *activeEnpoint) resetLastTestLocked() {
 	e.lastTest = time.Now()
 }
 
-func (e *activeEnpoint) setTesting(testing, resetTimer bool) bool {
+func (e *activeEnpoint) recordTest(retry bool) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.testing == testing {
-		// Already in the target state (test in progress already).
-		return false
-	}
-	e.testing = testing
-	if resetTimer {
-		e.resetLastTestLocked()
-	}
-	return true
+	e.retry = retry
+	e.resetLastTestLocked()
+	e.mu.Unlock()
 }
 
 func (e *activeEnpoint) test() {
-	if e.setTesting(true, false) {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), e.manager.backgroundTestTimeout())
-			defer cancel()
-			err := e.manager.Test(ctx)
-			reset := err == nil // do not reset test timer if test failed.
-			e.setTesting(false, reset)
-		}()
+	e.mu.Lock()
+	if e.testing {
+		e.mu.Unlock()
+		return
 	}
+	e.testing = true
+	e.mu.Unlock()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), e.manager.backgroundTestTimeout())
+		defer cancel()
+		if err := e.manager.Test(ctx); err != nil {
+			e.recordTest(true)
+		}
+		e.mu.Lock()
+		// Failures during the scan may have already crossed the threshold.
+		atomic.StoreUint32(&e.consecutiveErrors, 0)
+		e.testing = false
+		e.mu.Unlock()
+	}()
 }
 
 func (e *activeEnpoint) do(action func(e Endpoint) error) error {

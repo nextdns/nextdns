@@ -70,11 +70,13 @@ func probeCandidates() (discovered, anycast StaticProvider, system *DNSEndpoint)
 func TestManager_SlowPreferredDoHBeforePlainDNS(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		discovered, anycast, system := probeCandidates()
+		unused := &closeTrackingTransport{RoundTripper: &errTransport{}}
+		discovered[1].(*DOHEndpoint).transport = unused
 		m := Manager{
 			Providers: []Provider{discovered, anycast, StaticProvider{system}},
 			EndpointTester: func(e Endpoint) Tester {
 				return func(ctx context.Context, _ string) error {
-					if e == system {
+					if e != discovered[0] {
 						return nil
 					}
 					select {
@@ -94,6 +96,49 @@ func TestManager_SlowPreferredDoHBeforePlainDNS(t *testing.T) {
 		if got := m.activeEndpoint.Load().Endpoint; got != discovered[0] {
 			t.Errorf("selected %v, want %v", got, discovered[0])
 		}
+		if unused.closes != 1 {
+			t.Errorf("unused probe idle cleanup calls = %d, want 1", unused.closes)
+		}
+	})
+}
+
+func TestManager_StalledFirstProbeKeepsSlowActiveDoH(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		discovered, anycast, system := probeCandidates()
+		m := Manager{
+			InitEndpoint: discovered[1],
+			Providers:    []Provider{discovered, anycast, StaticProvider{system}},
+			EndpointTester: func(e Endpoint) Tester {
+				return func(ctx context.Context, _ string) error {
+					switch e {
+					case discovered[1]:
+						select {
+						case <-time.After(4 * time.Second):
+							return nil
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					case system:
+						return nil
+					default:
+						<-ctx.Done()
+						return ctx.Err()
+					}
+				}
+			},
+		}
+		active, err := m.getActiveEndpoint(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), DefaultBackgroundTestTimeout)
+		defer cancel()
+		if err := m.Test(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := m.activeEndpoint.Load(); got != active {
+			t.Errorf("selected %v, want %v", got.Endpoint, active.Endpoint)
+		}
 	})
 }
 
@@ -103,9 +148,11 @@ func TestManager_StalledProbesLeaveTimeForFallback(t *testing.T) {
 		var tried []Endpoint
 		m := Manager{
 			Providers: []Provider{discovered, anycast, StaticProvider{system}},
+			OnError: func(e Endpoint, err error) {
+				tried = append(tried, e)
+			},
 			EndpointTester: func(e Endpoint) Tester {
 				return func(ctx context.Context, _ string) error {
-					tried = append(tried, e)
 					if e.Protocol() == ProtocolDNS {
 						return ctx.Err()
 					}
@@ -119,13 +166,58 @@ func TestManager_StalledProbesLeaveTimeForFallback(t *testing.T) {
 		if err := m.Test(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if want := slices.Concat(discovered, anycast, StaticProvider{system}); !slices.Equal(tried, want) {
+		if want := slices.Concat(discovered, anycast); !slices.Equal(tried, want) {
 			t.Errorf("probe order = %v, want %v", tried, want)
 		}
 		if got := m.activeEndpoint.Load().Endpoint; got != system {
 			t.Errorf("selected %v, want %v", got, system)
 		}
 	})
+}
+
+func TestManager_BackgroundTimeoutRearmsRecovery(t *testing.T) {
+	for _, trigger := range []string{"query failures", "short interval"} {
+		t.Run(trigger, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				initial := &DOHEndpoint{Hostname: "initial"}
+				healthy := &DOHEndpoint{Hostname: "healthy", transport: &errTransport{}}
+				scans := 0
+				m := Manager{
+					InitEndpoint:          initial,
+					ErrorThreshold:        2,
+					BackgroundTestTimeout: time.Second,
+					Providers: []Provider{ProviderFunc(func(ctx context.Context) ([]Endpoint, error) {
+						scans++
+						if scans == 1 {
+							<-ctx.Done()
+							return nil, ctx.Err()
+						}
+						return []Endpoint{healthy}, nil
+					})},
+				}
+				fail := func(Endpoint) error { return errors.New("unreachable") }
+				_ = m.Do(t.Context(), fail)
+				synctest.Wait()
+				_ = m.Do(t.Context(), fail)
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				if got := m.activeEndpoint.Load().Endpoint; got != initial {
+					t.Fatalf("timeout selected %v, want %v", got, initial)
+				}
+				if trigger == "short interval" {
+					time.Sleep(minTestIntervalFailed)
+					_ = m.Do(t.Context(), func(Endpoint) error { return nil })
+				} else {
+					_ = m.Do(t.Context(), fail)
+					_ = m.Do(t.Context(), fail)
+				}
+				synctest.Wait()
+				if got := m.activeEndpoint.Load().Endpoint; got != healthy {
+					t.Errorf("retry selected %v, want %v", got, healthy)
+				}
+			})
+		})
+	}
 }
 
 func TestManager_EmptyDiscoveryKeepsInitEndpoint(t *testing.T) {
