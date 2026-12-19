@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
+
+	"github.com/nextdns/nextdns/netstatus"
 )
 
 // profile defines a profile ID with some optional conditions.
@@ -49,18 +52,35 @@ func newConfig(v string) (profile, error) {
 		}
 	} else if mac, err := net.ParseMAC(cond); err == nil {
 		c.MAC = mac
-	} else if iface, _ := net.InterfaceByName(cond); iface != nil {
-		c.Iface = cond
-		addrs, _ := iface.Addrs()
-		for _, addr := range addrs {
-			if ipnet, ok := addr.(*net.IPNet); ok {
-				c.DestIPs = append(c.DestIPs, ipnet.IP)
-			}
-		}
 	} else {
-		return profile{}, fmt.Errorf("%s: invalid condition format or non-existent interface name", cond)
+		if cond == "" || strings.Contains(cond, " #") || strings.ContainsAny(cond, "\x00\r\n") {
+			return profile{}, fmt.Errorf("%q: invalid interface condition", cond)
+		}
+		// Reject malformed address literals while allowing interface names such as
+		// "LAN: Office" to be configured before the interface exists.
+		addr, _, _ := strings.Cut(cond, "/")
+		looksLikeIPv4 := strings.Count(addr, ".") == 3 && strings.Trim(addr, "0123456789.") == ""
+		if looksLikeIPv4 || strings.Count(cond, ":") > 1 {
+			return profile{}, fmt.Errorf("%s: invalid condition format", cond)
+		}
+		c.Iface = cond
 	}
 	return c, nil
+}
+
+func (p *profile) setInterfaceIPs(ifaces []netstatus.Interface) {
+	p.DestIPs = nil
+	for _, iface := range ifaces {
+		if iface.Name != p.Iface {
+			continue
+		}
+		for _, addr := range iface.Addrs {
+			if ipnet, ok := addr.(*net.IPNet); ok {
+				p.DestIPs = append(p.DestIPs, ipnet.IP)
+			}
+		}
+		return
+	}
 }
 
 // Match returns true if the rule matches ip or interface and mac.
@@ -149,6 +169,21 @@ func (ps *Profiles) get(sourceIP, destIP net.IP, mac net.HardwareAddr, user stri
 		}
 	}
 	return def
+}
+
+func (ps Profiles) HasInterfaceRules() bool {
+	return slices.ContainsFunc(ps, func(p profile) bool { return p.Iface != "" })
+}
+
+// WithInterfaces returns a copy with interface rules matched against the snapshot.
+func (ps Profiles) WithInterfaces(ifaces []netstatus.Interface) Profiles {
+	updated := slices.Clone(ps)
+	for i := range updated {
+		if updated[i].Iface != "" {
+			updated[i].setInterfaceIPs(ifaces)
+		}
+	}
+	return updated
 }
 
 func (ps *Profiles) HasUserRules() bool {
