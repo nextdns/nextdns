@@ -228,6 +228,62 @@ func (l pipeListener) Accept() (net.Conn, error) {
 func (l pipeListener) Close() error   { close(l); return nil }
 func (l pipeListener) Addr() net.Addr { return &net.TCPAddr{} }
 
+func TestServeTCP_ReadTimeoutLogging(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		afterQuery bool
+		partial    int
+	}{
+		{name: "idle"},
+		{name: "idle after reply", afterQuery: true},
+		{name: "partial header", partial: 1},
+		{name: "header only", partial: 2},
+		{name: "partial body", afterQuery: true, partial: 3},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				logged := make(chan error, 1)
+				p := Proxy{
+					Upstream: truncationResolver{packTruncationMessage(t, truncationMessage(1))},
+					ErrorLog: func(err error) { logged <- err },
+				}
+				l := make(pipeListener)
+				defer l.Close()
+				slots, connections := make(chan struct{}, 1), make(chan struct{}, 1)
+				go func() { _ = p.serveTCP(l, slots, connections) }()
+				server, client := net.Pipe()
+				defer client.Close()
+				l <- tcpTestConn{server}
+				if tt.afterQuery {
+					sendTestQuery(t, client, 7)
+					readTestResponse(t, client)
+				}
+				if tt.partial > 0 {
+					if _, err := client.Write(tcpTestQuery(t, 8)[:tt.partial]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				time.Sleep(tcpClientReadTimeout)
+				synctest.Wait()
+				if len(connections) != 0 || len(slots) != 0 {
+					t.Fatal("read timeout retained a connection or query slot")
+				}
+				select {
+				case err := <-logged:
+					var timeout net.Error
+					if tt.partial == 0 || !errors.As(err, &timeout) || !timeout.Timeout() {
+						t.Fatalf("unexpected error log: %v", err)
+					}
+				default:
+					if tt.partial != 0 {
+						t.Fatal("missing partial frame timeout")
+					}
+				}
+			})
+		})
+	}
+}
+
 func TestServeTCP_ConnectionLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := make(pipeListener)

@@ -26,6 +26,8 @@ const tcpClientWriteTimeout = 10 * time.Second
 const maxTCPPipelinedRequests = 4
 const maxTCPConnections = 128
 
+var errTCPIdle = errors.New("idle TCP connection")
+
 func (p Proxy) serveTCP(l net.Listener, inflightRequests, connections chan struct{}) error {
 	bpool := &sync.Pool{
 		New: func() any {
@@ -49,10 +51,8 @@ func (p Proxy) serveTCP(l net.Listener, inflightRequests, connections chan struc
 		}
 		go func() {
 			defer func() { <-connections }()
-			if err := p.serveTCPConn(c, inflightRequests, bpool); err != nil {
-				if p.ErrorLog != nil {
-					p.ErrorLog(err)
-				}
+			if err := p.serveTCPConn(c, inflightRequests, bpool); !errors.Is(err, errTCPIdle) {
+				p.logErr(err)
 			}
 		}()
 	}
@@ -183,7 +183,12 @@ func (p Proxy) serveTCPConn(c net.Conn, inflightRequests chan struct{}, bpool *s
 
 func readTCP(r io.Reader) ([]byte, error) {
 	var header [2]byte
-	if _, err := io.ReadFull(r, header[:]); err != nil {
+	if n, err := io.ReadFull(r, header[:]); err != nil {
+		// Only a timeout between frames is a normal idle close.
+		var netErr net.Error
+		if n == 0 && errors.As(err, &netErr) && netErr.Timeout() {
+			return nil, fmt.Errorf("%w: %w", errTCPIdle, err)
+		}
 		return nil, err
 	}
 	size := binary.BigEndian.Uint16(header[:])
