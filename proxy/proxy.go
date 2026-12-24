@@ -150,22 +150,34 @@ func (p Proxy) ListenAndServe(ctx context.Context) error {
 	return fmt.Errorf("proxy: %w", context.Cause(ctx))
 }
 
-func (p Proxy) Resolve(ctx context.Context, q query.Query, buf []byte) (n int, i resolver.ResolveInfo, err error) {
+// Resolve uses the caller's deadline. The UDP and TCP handlers also impose
+// the configured request timeout.
+func (p Proxy) Resolve(ctx context.Context, q query.Query, buf []byte) (int, resolver.ResolveInfo, error) {
+	return p.resolve(ctx, 0, q, buf)
+}
+
+func (p Proxy) resolve(ctx context.Context, timeout time.Duration, q query.Query, buf []byte) (n int, i resolver.ResolveInfo, err error) {
+	// Keep the client context separate. Once a request times out, its context
+	// cannot tell us whether the client disconnected before discovery.
+	requestCtx := ctx
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		requestCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
 	if p.LocalResolver != nil {
 		if _n, _i, _err := hostsResolve(p.LocalResolver, q, buf); _err == nil {
 			return _n, _i, nil
 		}
 	}
 
-	priv := q.Type == query.TypePTR && isPrivateReverse(q.Name)
-
-	if !p.BogusPriv || !priv {
-		n, i, err = p.Upstream.Resolve(ctx, q, buf)
+	privatePTR := p.BogusPriv && q.Type == query.TypePTR && isPrivateReverse(q.Name)
+	if !privatePTR {
+		n, i, err = p.Upstream.Resolve(requestCtx, q, buf)
 	}
 
 	if q.RecursionDesired && p.DiscoveryResolver != nil && (n <= 0 || isNXDomain(buf[:n])) {
-		// Preserve discovery on upstream timeouts, but don't start new DNS
-		// queries for a disconnected client.
 		if ctx.Err() == context.Canceled || errors.Is(err, context.Canceled) {
 			if err == nil {
 				err = ctx.Err()
@@ -177,7 +189,7 @@ func (p Proxy) Resolve(ctx context.Context, q query.Query, buf []byte) (n int, i
 		}
 	}
 
-	if p.BogusPriv && priv {
+	if privatePTR {
 		n = replyRCode(dnsmessage.RCodeNameError, q, buf)
 		return n, i, nil
 	}

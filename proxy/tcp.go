@@ -228,16 +228,10 @@ func (p Proxy) serveTCPConn(ctx context.Context, c net.Conn, inflightRequests ch
 				// Malformed query: reply with FORMERR and skip upstream resolution.
 				rsize = replyRCode(dnsmessage.RCodeFormatError, q, rbuf)
 			} else {
-				ctx := connCtx
-				if p.Timeout > 0 {
-					var cancel context.CancelFunc
-					ctx, cancel = context.WithTimeout(ctx, p.Timeout)
-					defer cancel()
-				}
 				if err = connCtx.Err(); err != nil {
 					return
 				}
-				rsize, ri, err = p.Resolve(ctx, q, rbuf)
+				rsize, ri, err = p.resolve(connCtx, p.Timeout, q, rbuf)
 				if canceled := connCtx.Err(); canceled != nil {
 					err = canceled
 					return

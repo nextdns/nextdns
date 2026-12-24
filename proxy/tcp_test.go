@@ -91,6 +91,9 @@ func newGatedTCPResolver(t *testing.T) gatedTCPResolver {
 func (r gatedTCPResolver) Resolve(ctx context.Context, q query.Query, dst []byte) (int, resolver.ResolveInfo, error) {
 	r.started <- ctx
 	<-r.resume
+	if err := ctx.Err(); err != nil {
+		return 0, resolver.ResolveInfo{}, err
+	}
 	return r.truncationResolver.Resolve(ctx, q, dst)
 }
 
@@ -222,6 +225,33 @@ func testTCPDisconnect(t *testing.T, next []byte) {
 		synctest.Wait()
 		if len(slots) != 0 {
 			t.Fatal("canceled lookups retained slots after returning")
+		}
+	})
+}
+
+func TestServeTCPConn_DisconnectAfterTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newGatedTCPResolver(t)
+		discovery := &proxyHostResolver{}
+		p := Proxy{Upstream: r, Timeout: time.Second, DiscoveryResolver: discovery}
+		slots := make(chan struct{}, 1)
+		client, done := serveTestTCP(p, slots)
+		sendTestQuery(t, client, 1)
+		// Keep the upstream blocked until the deadline and then the disconnect.
+		ctx := <-r.started
+		time.Sleep(p.Timeout)
+		synctest.Wait()
+		if ctx.Err() != context.DeadlineExceeded {
+			t.Errorf("expected request deadline before disconnect, got %v", ctx.Err())
+		}
+		client.Close()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+		close(r.resume)
+		synctest.Wait()
+		if discovery.calls != 0 || len(slots) != 0 {
+			t.Fatalf("after disconnect: %d discovery calls, %d active queries", discovery.calls, len(slots))
 		}
 	})
 }
