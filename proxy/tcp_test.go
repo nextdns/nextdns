@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -171,16 +172,60 @@ func testTCPDisconnect(t *testing.T, next []byte) {
 	})
 }
 
+func TestServeTCPConn_PipelineTimeouts(t *testing.T) {
+	const wait = tcpClientReadTimeout + maxTCPPipelinedRequests*tcpClientWriteTimeout
+	frame := tcpTestQuery(t, maxTCPPipelinedRequests+1)
+	for _, tt := range []struct {
+		name  string
+		next  []byte
+		after time.Duration
+		want  error
+	}{
+		{"no next frame", nil, wait, errTCPPipelineTimeout},
+		{"queued frame", frame, wait, errTCPPipelineTimeout},
+		// The reader stays active while the pipeline is full. An incomplete
+		// fifth query therefore gets the normal frame read deadline.
+		{"header only", frame[:2], tcpClientReadTimeout, os.ErrDeadlineExceeded},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newGatedTCPResolver(t)
+				defer close(r.resume)
+				slots := make(chan struct{}, maxTCPPipelinedRequests)
+				client, done := serveTestTCP(Proxy{Upstream: r}, slots)
+				defer client.Close()
+				for i := range cap(slots) {
+					sendTestQuery(t, client, uint16(i))
+				}
+				synctest.Wait()
+				if len(tt.next) > 0 {
+					if _, err := client.Write(tt.next); err != nil {
+						t.Fatal(err)
+					}
+				}
+				start := time.Now()
+				err := <-done
+				if elapsed := time.Since(start); elapsed != tt.after || !errors.Is(err, tt.want) {
+					t.Fatalf("closed after %v with %v, want %v with %v", elapsed, err, tt.after, tt.want)
+				}
+				for range cap(slots) {
+					if ctx := <-r.started; ctx.Err() != context.Canceled {
+						t.Fatal("pipeline timeout did not cancel lookup")
+					}
+				}
+			})
+		})
+	}
+}
+
 func TestServeTCPConn_QueueLimit(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
 		frames int
 		size   int
-		want   error
 	}{
-		{"count", maxTCPQueuedRequests + 1, 32, errTCPQueueFull},
-		{"bytes", 2, maxTCPSize/2 + 1, errTCPQueueFull},
-		{"stalled", 1, maxTCPSize, errTCPPipelineTimeout},
+		{"count", maxTCPQueuedRequests + 1, 32},
+		{"bytes", 2, maxTCPSize/2 + 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -200,8 +245,8 @@ func TestServeTCPConn_QueueLimit(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if err := <-done; !errors.Is(err, tt.want) {
-					t.Fatalf("want %v, got %v", tt.want, err)
+				if err := <-done; !errors.Is(err, errTCPQueueFull) {
+					t.Fatalf("want full queue, got %v", err)
 				}
 			})
 		})
