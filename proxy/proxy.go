@@ -109,68 +109,46 @@ func (p Proxy) ListenAndServe(ctx context.Context) error {
 	}
 
 	lc := &net.ListenConfig{}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	expReturns := (len(addrs) * 2) + 1
-	errs := make(chan error, expReturns)
-	var closeAll []func() error
-	var closeAllMu sync.Mutex
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var listeners sync.WaitGroup
+	// A bind may finish after cancellation. AfterFunc closes such sockets
+	// immediately, and shutdown waits for both the close and the serve loop.
+	closeOnCancel := func(closeSocket func() error) {
+		listeners.Add(1)
+		context.AfterFunc(ctx, func() {
+			defer listeners.Done()
+			_ = closeSocket()
+		})
+	}
 	tcpConnections := make(chan struct{}, maxTCPConnections)
 	inflightRequests := make(chan struct{}, p.maxInflightRequests())
 
 	for _, addr := range addrs {
-		go func(addr string) {
-			var err error
+		listeners.Go(func() {
 			p.logInfof("Listening on UDP/%s", addr)
 			udp, err := lc.ListenPacket(ctx, "udp", addr)
 			if err == nil {
-				closeAllMu.Lock()
-				closeAll = append(closeAll, udp.Close)
-				closeAllMu.Unlock()
+				closeOnCancel(udp.Close)
 				err = p.serveUDP(udp, inflightRequests)
 			}
-			cancel()
-			if err != nil {
-				err = fmt.Errorf("udp: %w", err)
-			}
-			errs <- err
-		}(addr)
+			cancel(fmt.Errorf("udp: %w", err))
+		})
 
-		go func(addr string) {
-			var err error
+		listeners.Go(func() {
 			p.logInfof("Listening on TCP/%s", addr)
 			tcp, err := lc.Listen(ctx, "tcp", addr)
 			if err == nil {
-				closeAllMu.Lock()
-				closeAll = append(closeAll, tcp.Close)
-				closeAllMu.Unlock()
+				closeOnCancel(tcp.Close)
 				err = p.serveTCP(tcp, inflightRequests, tcpConnections)
 			}
-			cancel()
-			if err != nil {
-				err = fmt.Errorf("tcp: %w", err)
-			}
-			errs <- err
-		}(addr)
+			cancel(fmt.Errorf("tcp: %w", err))
+		})
 	}
 
 	<-ctx.Done()
-	errs <- ctx.Err()
-	for _, close := range closeAll {
-		_ = close()
-	}
-	// Wait for the two sockets (+ ctx err) to be terminated and return the
-	// initial error.
-	var err error
-	for range expReturns {
-		if e := <-errs; (err == nil || errors.Is(err, context.Canceled)) && e != nil {
-			err = e
-		}
-	}
-	if err != nil {
-		return fmt.Errorf("proxy: %w", err)
-	}
-	return nil
+	listeners.Wait()
+	return fmt.Errorf("proxy: %w", context.Cause(ctx))
 }
 
 func (p Proxy) Resolve(ctx context.Context, q query.Query, buf []byte) (n int, i resolver.ResolveInfo, err error) {

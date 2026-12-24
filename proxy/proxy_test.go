@@ -57,6 +57,52 @@ func TestProxy_maxInflightRequests(t *testing.T) {
 	}
 }
 
+func TestProxy_ListenAndServeCanceledDuringStartup(t *testing.T) {
+	// Hold both listeners just before binding. Even a successful bind after
+	// cancellation must be closed before ListenAndServe returns.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	starting := make(chan struct{}, 2)
+	resume := make(chan struct{})
+	p := Proxy{
+		Addrs: []string{"127.0.0.1:0"},
+		InfoLog: func(string) {
+			starting <- struct{}{}
+			<-resume
+		},
+	}
+	done := make(chan error, 1)
+	go func() { done <- p.ListenAndServe(ctx) }()
+	<-starting
+	<-starting
+	cancel()
+	close(resume)
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ListenAndServe returned %v, want context.Canceled", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdown missed a late listener")
+	}
+}
+
+func TestProxy_ListenAndServeBindFailure(t *testing.T) {
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	p := Proxy{Addrs: []string{l.Addr().String()}}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	err = p.ListenAndServe(ctx)
+	var op *net.OpError
+	if !errors.As(err, &op) || op.Op != "listen" || errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected original listen error, got %v", err)
+	}
+}
+
 func TestProxy_ResolveDiscoveryFallback(t *testing.T) {
 	m := truncationMessage(0)
 	m.Header = dnsmessage.Header{ID: 1, RecursionDesired: true}
