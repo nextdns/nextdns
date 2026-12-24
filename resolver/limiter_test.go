@@ -82,6 +82,38 @@ func TestDNS53FreshCacheBypassesBusyLimiter(t *testing.T) {
 	}
 }
 
+func TestDNS53ResolveCancellationInterruptsRead(t *testing.T) {
+	addr, requestReceived, resume := startTestDNSServer(t, true)
+	defer close(resume)
+	limiter := newRequestLimiter(1)
+	q, _ := cachedTestQuery(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := (DNS53{}).resolve(ctx, q, make([]byte, 512), addr, limiter)
+		done <- err
+	}()
+	select {
+	case <-requestReceived:
+	case <-time.After(time.Second):
+		t.Fatal("DNS53 request did not reach the server")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("resolve() error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("resolve() did not stop after context cancellation")
+	}
+	if err := limiter.tryAcquire(); err != nil {
+		t.Fatal("canceled query retained upstream slot")
+	}
+	limiter.release()
+}
+
 func TestDOHFreshCacheBypassesBusyLimiter(t *testing.T) {
 	q, response := cachedTestQuery(t)
 	l := newRequestLimiter(1)

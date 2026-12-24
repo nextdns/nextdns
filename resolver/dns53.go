@@ -57,19 +57,29 @@ func (r DNS53) resolve(ctx context.Context, q query.Query, buf []byte, addr stri
 	}
 	c, err := d.DialContext(ctx, "udp", addr)
 	if err != nil {
-		return n, i, fmt.Errorf("dial: %v", err)
+		return n, i, fmt.Errorf("dial: %w", err)
 	}
+	// DialContext stops watching ctx once the socket is connected. Interrupt
+	// pending I/O even when the caller has no request deadline.
 	defer c.Close()
+	stopCancel := context.AfterFunc(ctx, func() { _ = c.Close() })
+	defer stopCancel()
 	if t, ok := ctx.Deadline(); ok {
 		_ = c.SetDeadline(t)
 	}
 	_, err = c.Write(q.Payload)
 	if err != nil {
-		return n, i, fmt.Errorf("write: %v", err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = ctxErr
+		}
+		return n, i, fmt.Errorf("write: %w", err)
 	}
 	for {
 		if n, err = c.Read(buf); err != nil {
-			return n, i, fmt.Errorf("read: %v", err)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				err = ctxErr
+			}
+			return n, i, fmt.Errorf("read: %w", err)
 		}
 		if n < 2 {
 			continue

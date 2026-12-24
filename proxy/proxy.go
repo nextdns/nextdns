@@ -56,16 +56,16 @@ type Proxy struct {
 	// with NXDOMAIN.
 	BogusPriv bool
 
-	// Timeout defines the maximum allowed time allowed for a request before
-	// being cancelled.
+	// Timeout limits resolution once a request is admitted. Time waiting
+	// in a TCP connection's queue does not count toward this limit.
 	Timeout time.Duration
 
-	// Maximum number of inflight requests. Further UDP requests receive
-	// SERVFAIL and further TCP connections are closed without blocking a
-	// listener loop.
+	// Maximum number of inflight requests. At the limit, further UDP requests
+	// receive SERVFAIL and TCP requests close the requesting connection.
 	MaxInflightRequests uint
 
-	// QueryLog specifies an optional log function called for each received query.
+	// QueryLog specifies an optional log function for received queries. TCP
+	// drops log entries when too many callbacks are still running.
 	QueryLog func(QueryInfo)
 
 	// InfoLog specifies an option log function called when some actions are
@@ -73,7 +73,7 @@ type Proxy struct {
 	InfoLog func(string)
 
 	// ErrorLog specifies an optional log function for errors. If not set,
-	// errors are not reported.
+	// errors are not reported. TCP bounds concurrent callbacks as for QueryLog.
 	ErrorLog func(error)
 }
 
@@ -81,9 +81,8 @@ const defaultMaxInflightRequests = 256
 
 var errTooManyInflightRequests = errors.New("too many inflight proxy requests")
 
-// ListenAndServe listens on UDP and TCP and serve DNS queries. If ctx is
-// canceled, listeners are closed and ListenAndServe returns context.Canceled
-// error.
+// ListenAndServe serves DNS queries on UDP and TCP. Cancellation closes
+// the listeners and established TCP connections before returning.
 func (p Proxy) ListenAndServe(ctx context.Context) error {
 	var addrs []string
 
@@ -109,89 +108,88 @@ func (p Proxy) ListenAndServe(ctx context.Context) error {
 	}
 
 	lc := &net.ListenConfig{}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	expReturns := (len(addrs) * 2) + 1
-	errs := make(chan error, expReturns)
-	var closeAll []func() error
-	var closeAllMu sync.Mutex
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var listeners sync.WaitGroup
+	// A bind may finish after cancellation. AfterFunc closes such sockets
+	// immediately, and shutdown waits for both the close and the serve loop.
+	closeOnCancel := func(closeSocket func() error) {
+		listeners.Add(1)
+		context.AfterFunc(ctx, func() {
+			defer listeners.Done()
+			_ = closeSocket()
+		})
+	}
+	tcpConnections := make(chan struct{}, maxTCPConnections)
 	inflightRequests := make(chan struct{}, p.maxInflightRequests())
 
 	for _, addr := range addrs {
-		go func(addr string) {
-			var err error
+		listeners.Go(func() {
 			p.logInfof("Listening on UDP/%s", addr)
 			udp, err := lc.ListenPacket(ctx, "udp", addr)
 			if err == nil {
-				closeAllMu.Lock()
-				closeAll = append(closeAll, udp.Close)
-				closeAllMu.Unlock()
+				closeOnCancel(udp.Close)
 				err = p.serveUDP(udp, inflightRequests)
 			}
-			cancel()
-			if err != nil {
-				err = fmt.Errorf("udp: %w", err)
-			}
-			errs <- err
-		}(addr)
+			cancel(fmt.Errorf("udp: %w", err))
+		})
 
-		go func(addr string) {
-			var err error
+		listeners.Go(func() {
 			p.logInfof("Listening on TCP/%s", addr)
 			tcp, err := lc.Listen(ctx, "tcp", addr)
 			if err == nil {
-				closeAllMu.Lock()
-				closeAll = append(closeAll, tcp.Close)
-				closeAllMu.Unlock()
-				err = p.serveTCP(tcp, inflightRequests)
+				closeOnCancel(tcp.Close)
+				err = p.serveTCP(ctx, tcp, inflightRequests, tcpConnections)
 			}
-			cancel()
-			if err != nil {
-				err = fmt.Errorf("tcp: %w", err)
-			}
-			errs <- err
-		}(addr)
+			cancel(fmt.Errorf("tcp: %w", err))
+		})
 	}
 
 	<-ctx.Done()
-	errs <- ctx.Err()
-	for _, close := range closeAll {
-		_ = close()
-	}
-	// Wait for the two sockets (+ ctx err) to be terminated and return the
-	// initial error.
-	var err error
-	for range expReturns {
-		if e := <-errs; (err == nil || errors.Is(err, context.Canceled)) && e != nil {
-			err = e
-		}
-	}
-	if err != nil {
-		return fmt.Errorf("proxy: %w", err)
-	}
-	return nil
+	listeners.Wait()
+	return fmt.Errorf("proxy: %w", context.Cause(ctx))
 }
 
-func (p Proxy) Resolve(ctx context.Context, q query.Query, buf []byte) (n int, i resolver.ResolveInfo, err error) {
+// Resolve uses the caller's deadline. The UDP and TCP handlers also impose
+// the configured request timeout.
+func (p Proxy) Resolve(ctx context.Context, q query.Query, buf []byte) (int, resolver.ResolveInfo, error) {
+	return p.resolve(ctx, 0, q, buf)
+}
+
+func (p Proxy) resolve(ctx context.Context, timeout time.Duration, q query.Query, buf []byte) (n int, i resolver.ResolveInfo, err error) {
+	// Keep the client context separate. Once a request times out, its context
+	// cannot tell us whether the client disconnected before discovery.
+	requestCtx := ctx
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		requestCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
 	if p.LocalResolver != nil {
 		if _n, _i, _err := hostsResolve(p.LocalResolver, q, buf); _err == nil {
 			return _n, _i, nil
 		}
 	}
 
-	priv := q.Type == query.TypePTR && isPrivateReverse(q.Name)
-
-	if !p.BogusPriv || !priv {
-		n, i, err = p.Upstream.Resolve(ctx, q, buf)
+	privatePTR := p.BogusPriv && q.Type == query.TypePTR && isPrivateReverse(q.Name)
+	if !privatePTR {
+		n, i, err = p.Upstream.Resolve(requestCtx, q, buf)
 	}
 
 	if q.RecursionDesired && p.DiscoveryResolver != nil && (n <= 0 || isNXDomain(buf[:n])) {
+		if ctx.Err() == context.Canceled || errors.Is(err, context.Canceled) {
+			if err == nil {
+				err = ctx.Err()
+			}
+			return n, i, err
+		}
 		if _n, _i, _err := hostsResolve(p.DiscoveryResolver, q, buf); _err == nil {
 			return _n, _i, nil
 		}
 	}
 
-	if p.BogusPriv && priv {
+	if privatePTR {
 		n = replyRCode(dnsmessage.RCodeNameError, q, buf)
 		return n, i, nil
 	}
@@ -206,9 +204,9 @@ func (p Proxy) maxInflightRequests() int {
 	return int(p.MaxInflightRequests)
 }
 
-func tryAcquireRequest(inflightRequests chan struct{}) bool {
+func tryAcquireSlot(slots chan struct{}) bool {
 	select {
-	case inflightRequests <- struct{}{}:
+	case slots <- struct{}{}:
 		return true
 	default:
 		return false

@@ -485,7 +485,8 @@ func (e *activeEnpoint) do(action func(e Endpoint) error) error {
 		e.test()
 	}
 	if err := action(e.Endpoint); err != nil {
-		if errors.Is(err, ErrUpstreamBusy) {
+		// Local admission and client disconnects say nothing about endpoint health.
+		if errors.Is(err, ErrUpstreamBusy) || errors.Is(err, context.Canceled) {
 			return err
 		}
 		errThreshold := e.manager.ErrorThreshold

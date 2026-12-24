@@ -423,7 +423,7 @@ func TestActiveEndpoint_Test_ClearsTestingWhenManagerBlocked(t *testing.T) {
 	}
 }
 
-func TestActiveEndpoint_UpstreamBusyDoesNotAffectHealth(t *testing.T) {
+func TestActiveEndpoint_LocalErrorsDoNotAffectHealth(t *testing.T) {
 	m := newTestManager(t)
 	m.ErrorThreshold = 1
 	ae := &activeEnpoint{
@@ -433,14 +433,14 @@ func TestActiveEndpoint_UpstreamBusyDoesNotAffectHealth(t *testing.T) {
 		testInterval: time.Hour,
 	}
 
-	err := ae.do(func(Endpoint) error {
-		return fmt.Errorf("request rejected: %w", ErrUpstreamBusy)
-	})
-	if err == nil {
-		t.Fatal("do() error = nil, want admission error")
-	}
-	if got := atomic.LoadUint32(&ae.consecutiveErrors); got != 0 {
-		t.Fatalf("consecutiveErrors = %d, want 0", got)
+	for _, cause := range []error{ErrUpstreamBusy, context.Canceled} {
+		err := ae.do(func(Endpoint) error { return fmt.Errorf("request: %w", cause) })
+		if !errors.Is(err, cause) {
+			t.Fatalf("do() error = %v, want %v", err, cause)
+		}
+		if got := atomic.LoadUint32(&ae.consecutiveErrors); got != 0 {
+			t.Fatalf("consecutiveErrors after %v = %d, want 0", cause, got)
+		}
 	}
 	ae.mu.RLock()
 	testingEndpoint := ae.testing
