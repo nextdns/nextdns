@@ -81,9 +81,8 @@ const defaultMaxInflightRequests = 256
 
 var errTooManyInflightRequests = errors.New("too many inflight proxy requests")
 
-// ListenAndServe listens on UDP and TCP and serve DNS queries. If ctx is
-// canceled, listeners are closed and ListenAndServe returns context.Canceled
-// error.
+// ListenAndServe serves DNS queries on UDP and TCP. Cancellation closes
+// the listeners and established TCP connections before returning.
 func (p Proxy) ListenAndServe(ctx context.Context) error {
 	var addrs []string
 
@@ -140,7 +139,7 @@ func (p Proxy) ListenAndServe(ctx context.Context) error {
 			tcp, err := lc.Listen(ctx, "tcp", addr)
 			if err == nil {
 				closeOnCancel(tcp.Close)
-				err = p.serveTCP(tcp, inflightRequests, tcpConnections)
+				err = p.serveTCP(ctx, tcp, inflightRequests, tcpConnections)
 			}
 			cancel(fmt.Errorf("tcp: %w", err))
 		})

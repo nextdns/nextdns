@@ -48,7 +48,13 @@ func limitTCPLog[T any](log func(T)) func(T) {
 	}
 }
 
-func (p Proxy) serveTCP(l net.Listener, inflightRequests, connections chan struct{}) error {
+func (p Proxy) serveTCP(ctx context.Context, l net.Listener, inflightRequests, connections chan struct{}) error {
+	// On shutdown or an accept failure, close all accepted sockets before
+	// returning. A restart can then safely allocate a new connection budget.
+	ctx, cancel := context.WithCancel(ctx)
+	var handlers sync.WaitGroup
+	defer handlers.Wait()
+	defer cancel()
 	p.QueryLog = limitTCPLog(p.QueryLog)
 	p.ErrorLog = limitTCPLog(p.ErrorLog)
 	bpool := &sync.Pool{
@@ -65,15 +71,21 @@ func (p Proxy) serveTCP(l net.Listener, inflightRequests, connections chan struc
 			}
 			return err
 		}
+		if ctx.Err() != nil {
+			c.Close()
+			return ctx.Err()
+		}
 		select {
 		case connections <- struct{}{}:
 		default:
 			c.Close()
 			continue
 		}
+		handlers.Add(1)
 		go func() {
-			err := p.serveTCPConn(c, inflightRequests, bpool)
+			err := p.serveTCPConn(ctx, c, inflightRequests, bpool)
 			<-connections
+			handlers.Done()
 			if err != nil && !errors.Is(err, errTCPIdle) {
 				p.logErr(err)
 			}
@@ -81,10 +93,10 @@ func (p Proxy) serveTCP(l net.Listener, inflightRequests, connections chan struc
 	}
 }
 
-func (p Proxy) serveTCPConn(c net.Conn, inflightRequests chan struct{}, bpool *sync.Pool) error {
+func (p Proxy) serveTCPConn(ctx context.Context, c net.Conn, inflightRequests chan struct{}, bpool *sync.Pool) error {
 	// Outstanding lookups keep their own inflight slots until they return.
 	// Closing a connection must not wait for a resolver or a log callback.
-	connCtx, cancelConn := context.WithCancel(context.Background())
+	connCtx, cancelConn := context.WithCancel(ctx)
 	defer c.Close()
 	defer cancelConn()
 	localAddr := c.LocalAddr()
@@ -143,6 +155,10 @@ func (p Proxy) serveTCPConn(c net.Conn, inflightRequests chan struct{}, bpool *s
 			queuedBytes -= len(buf)
 		case <-pipelineTimeout:
 			return errTCPPipelineTimeout
+		}
+		// A frame or completion can be ready at the same time as shutdown.
+		if connCtx.Err() != nil {
+			return nil
 		}
 		active++
 		// Only a full pipeline can stall admission. Allow time for resolution
@@ -217,6 +233,9 @@ func (p Proxy) serveTCPConn(c net.Conn, inflightRequests chan struct{}, bpool *s
 					var cancel context.CancelFunc
 					ctx, cancel = context.WithTimeout(ctx, p.Timeout)
 					defer cancel()
+				}
+				if err = connCtx.Err(); err != nil {
+					return
 				}
 				rsize, ri, err = p.Resolve(ctx, q, rbuf)
 				if canceled := connCtx.Err(); canceled != nil {

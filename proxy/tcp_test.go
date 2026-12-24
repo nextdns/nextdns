@@ -25,7 +25,7 @@ func serveTestTCP(p Proxy, slots chan struct{}) (net.Conn, <-chan error) {
 	server, client := net.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		done <- p.serveTCPConn(tcpTestConn{server}, slots, &sync.Pool{New: func() any { return new(tcpBuf) }})
+		done <- p.serveTCPConn(context.Background(), tcpTestConn{server}, slots, &sync.Pool{New: func() any { return new(tcpBuf) }})
 	}()
 	return client, done
 }
@@ -118,6 +118,60 @@ func TestServeTCPConn_QuerySlotLifetime(t *testing.T) {
 	})
 }
 
+func TestServeTCP_Shutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		r := newGatedTCPResolver(t)
+		p := Proxy{Upstream: r}
+		l := make(pipeListener)
+		slots := make(chan struct{}, maxTCPPipelinedRequests)
+		connections := make(chan struct{}, 2)
+		done := make(chan error, 1)
+		go func() { done <- p.serveTCP(ctx, l, slots, connections) }()
+
+		server, idle := net.Pipe()
+		defer idle.Close()
+		l <- tcpTestConn{server}
+		server, busy := net.Pipe()
+		defer busy.Close()
+		l <- tcpTestConn{server}
+		for i := range cap(slots) + 1 {
+			sendTestQuery(t, busy, uint16(i))
+		}
+		synctest.Wait()
+		if len(r.started) != cap(slots) {
+			t.Fatal("expected a full pipeline with one queued query")
+		}
+
+		// The resolver deliberately remains blocked throughout shutdown.
+		cancel()
+		l.Close()
+		if err := <-done; !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("unexpected accept error: %v", err)
+		}
+		if len(connections) != 0 {
+			t.Error("shutdown retained TCP connections")
+		}
+		for _, c := range []net.Conn{idle, busy} {
+			var b [1]byte
+			if _, err := c.Read(b[:]); err != io.EOF {
+				t.Errorf("expected EOF after shutdown, got %v", err)
+			}
+		}
+		for range cap(slots) {
+			if ctx := <-r.started; ctx.Err() != context.Canceled {
+				t.Error("shutdown did not cancel lookup")
+			}
+		}
+		close(r.resume)
+		synctest.Wait()
+		if len(r.started) != 0 || len(slots) != 0 {
+			t.Error("queued query started or lookup slot leaked after shutdown")
+		}
+	})
+}
+
 func TestServeTCP_DisconnectCancelsLookups(t *testing.T) {
 	frame := tcpTestQuery(t, maxTCPPipelinedRequests+1)
 	for _, tt := range []struct {
@@ -141,7 +195,7 @@ func testTCPDisconnect(t *testing.T, next []byte) {
 		l := make(pipeListener)
 		defer l.Close()
 		slots, connections := make(chan struct{}, maxTCPPipelinedRequests), make(chan struct{}, 1)
-		go func() { _ = p.serveTCP(l, slots, connections) }()
+		go func() { _ = p.serveTCP(context.Background(), l, slots, connections) }()
 		server, client := net.Pipe()
 		l <- tcpTestConn{server}
 		for i := range cap(slots) {
@@ -405,7 +459,7 @@ func TestServeTCP_BlockedLogs(t *testing.T) {
 		l := make(pipeListener)
 		defer l.Close()
 		slots, connections := make(chan struct{}, 1), make(chan struct{}, 1)
-		go func() { _ = p.serveTCP(l, slots, connections) }()
+		go func() { _ = p.serveTCP(context.Background(), l, slots, connections) }()
 		// Each connection produces one reply, then an invalid length. Neither
 		// blocked log sink should prevent the next connection being served.
 		for i := range maxTCPLogCallbacks + 1 {
@@ -466,7 +520,7 @@ func TestServeTCP_ReadTimeoutLogging(t *testing.T) {
 				l := make(pipeListener)
 				defer l.Close()
 				slots, connections := make(chan struct{}, 1), make(chan struct{}, 1)
-				go func() { _ = p.serveTCP(l, slots, connections) }()
+				go func() { _ = p.serveTCP(context.Background(), l, slots, connections) }()
 				server, client := net.Pipe()
 				defer client.Close()
 				l <- tcpTestConn{server}
@@ -505,7 +559,7 @@ func TestServeTCP_ConnectionLimit(t *testing.T) {
 		l := make(pipeListener)
 		defer l.Close()
 		slots, connections := make(chan struct{}, 1), make(chan struct{}, 1)
-		go func() { _ = (Proxy{}).serveTCP(l, slots, connections) }()
+		go func() { _ = (Proxy{}).serveTCP(context.Background(), l, slots, connections) }()
 		server, idle := net.Pipe()
 		l <- server
 		// With just the first byte of a frame, this client owns only a connection slot.
