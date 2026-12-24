@@ -187,8 +187,12 @@ func (p Proxy) Resolve(ctx context.Context, q query.Query, buf []byte) (n int, i
 	}
 
 	if q.RecursionDesired && p.DiscoveryResolver != nil && (n <= 0 || isNXDomain(buf[:n])) {
-		// Discovery may issue its own DNS queries and cannot observe ctx.
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		// Preserve discovery on upstream timeouts, but don't start new DNS
+		// queries for a disconnected client.
+		if ctx.Err() == context.Canceled || errors.Is(err, context.Canceled) {
+			if err == nil {
+				err = ctx.Err()
+			}
 			return n, i, err
 		}
 		if _n, _i, _err := hostsResolve(p.DiscoveryResolver, q, buf); _err == nil {

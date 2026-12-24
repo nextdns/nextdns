@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/nextdns/nextdns/resolver"
 	"github.com/nextdns/nextdns/resolver/query"
@@ -25,7 +26,10 @@ func (r *proxyHostResolver) LookupHost(string) []string {
 	return []string{"192.0.2.1"}
 }
 
-func (*proxyHostResolver) LookupAddr(string) []string { return nil }
+func (r *proxyHostResolver) LookupAddr(string) []string {
+	r.calls++
+	return nil
+}
 
 func TestProxy_maxInflightRequests(t *testing.T) {
 	tests := []struct {
@@ -65,17 +69,24 @@ func TestProxy_ResolveDiscoveryFallback(t *testing.T) {
 		name     string
 		upstream error
 		cancel   bool
+		deadline bool
 		discover bool
 	}{
 		{name: "disconnect during lookup", upstream: errors.New("socket closed"), cancel: true},
 		{name: "canceled upstream", upstream: fmt.Errorf("resolve: %w", context.Canceled)},
-		{name: "expired deadline", upstream: fmt.Errorf("resolve: %w", context.DeadlineExceeded)},
+		{name: "live caller with upstream timeout", upstream: fmt.Errorf("resolve: %w", context.DeadlineExceeded), discover: true},
+		{name: "elapsed caller deadline", upstream: fmt.Errorf("resolve: %w", context.DeadlineExceeded), deadline: true, discover: true},
 		{name: "upstream unavailable", upstream: errors.New("upstream unavailable"), discover: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			discovery := &proxyHostResolver{}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
+			if tt.deadline {
+				var deadlineCancel context.CancelFunc
+				ctx, deadlineCancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer deadlineCancel()
+			}
 			p := Proxy{
 				Upstream: proxyResolverFunc(func(context.Context, query.Query, []byte) (int, resolver.ResolveInfo, error) {
 					if tt.cancel {
@@ -94,5 +105,26 @@ func TestProxy_ResolveDiscoveryFallback(t *testing.T) {
 				t.Fatalf("want original error without discovery, got err=%v calls=%d", err, discovery.calls)
 			}
 		})
+	}
+}
+
+func TestProxy_ResolveCanceledBogusPriv(t *testing.T) {
+	m := truncationMessage(0)
+	m.Header = dnsmessage.Header{ID: 2, RecursionDesired: true}
+	m.Questions[0].Type = dnsmessage.TypePTR
+	m.Questions[0].Name = dnsmessage.MustNewName("1.0.168.192.in-addr.arpa.")
+	q, err := query.New(packTruncationMessage(t, m), net.IPv4(127, 0, 0, 1), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	discovery := &proxyHostResolver{}
+	p := Proxy{BogusPriv: true, DiscoveryResolver: discovery}
+	if _, _, err := p.Resolve(ctx, q, make([]byte, 512)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Resolve() error = %v, want context.Canceled", err)
+	}
+	if discovery.calls != 0 {
+		t.Fatalf("discovery calls = %d, want 0", discovery.calls)
 	}
 }
