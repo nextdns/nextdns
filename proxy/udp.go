@@ -75,7 +75,7 @@ func (p Proxy) serveUDP(l net.PacketConn, inflightRequests chan struct{}) error 
 			continue
 		}
 		start := time.Now()
-		if !tryAcquireRequest(inflightRequests) {
+		if !tryAcquireSlot(inflightRequests) {
 			p.rejectUDP(c, &bpool, bp, qsize, lip, raddr, localPort, start)
 			continue
 		}

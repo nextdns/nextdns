@@ -20,13 +20,15 @@ const maxTCPSize = 65535
 
 type tcpBuf [maxTCPSize]byte
 
-const tcpClientReadTimeout = 10 * time.Second
-const tcpClientWriteTimeout = 10 * time.Second
+const (
+	tcpClientReadTimeout  = 10 * time.Second
+	tcpClientWriteTimeout = 10 * time.Second
 
-const maxTCPPipelinedRequests = 4
-const maxTCPConnections = 128
-const maxTCPLogCallbacks = 32
-const maxTCPQueuedRequests = 32
+	maxTCPConnections       = 128
+	maxTCPPipelinedRequests = 4
+	maxTCPQueuedRequests    = 32
+	maxTCPLogCallbacks      = 32
+)
 
 var errTCPIdle = errors.New("idle TCP connection")
 var errTCPPipelineTimeout = errors.New("TCP pipeline wait timed out")
@@ -40,7 +42,7 @@ func limitTCPLog[T any](log func(T)) func(T) {
 	}
 	slots := make(chan struct{}, maxTCPLogCallbacks)
 	return func(v T) {
-		if !tryAcquireRequest(slots) {
+		if !tryAcquireSlot(slots) {
 			return
 		}
 		defer func() { <-slots }()
@@ -75,9 +77,7 @@ func (p Proxy) serveTCP(ctx context.Context, l net.Listener, inflightRequests, c
 			c.Close()
 			return ctx.Err()
 		}
-		select {
-		case connections <- struct{}{}:
-		default:
+		if !tryAcquireSlot(connections) {
 			c.Close()
 			continue
 		}
@@ -174,7 +174,7 @@ func (p Proxy) serveTCPConn(ctx context.Context, c net.Conn, inflightRequests ch
 			}
 			pipelineTimeout = timer.C
 		}
-		if !tryAcquireRequest(inflightRequests) {
+		if !tryAcquireSlot(inflightRequests) {
 			return errTooManyInflightRequests
 		}
 		qsize := len(buf)

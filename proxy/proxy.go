@@ -204,9 +204,9 @@ func (p Proxy) maxInflightRequests() int {
 	return int(p.MaxInflightRequests)
 }
 
-func tryAcquireRequest(inflightRequests chan struct{}) bool {
+func tryAcquireSlot(slots chan struct{}) bool {
 	select {
-	case inflightRequests <- struct{}{}:
+	case slots <- struct{}{}:
 		return true
 	default:
 		return false
