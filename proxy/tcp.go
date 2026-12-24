@@ -25,10 +25,30 @@ const tcpClientWriteTimeout = 10 * time.Second
 
 const maxTCPPipelinedRequests = 4
 const maxTCPConnections = 128
+const maxTCPLogCallbacks = 32
 
 var errTCPIdle = errors.New("idle TCP connection")
+var errTCPPipelineTimeout = errors.New("TCP pipeline wait timed out")
+
+// Log in the existing worker after releasing its slots. Limit the number of
+// workers a slow sink can retain, independently for query and error logs.
+func limitTCPLog[T any](log func(T)) func(T) {
+	if log == nil {
+		return nil
+	}
+	slots := make(chan struct{}, maxTCPLogCallbacks)
+	return func(v T) {
+		if !tryAcquireRequest(slots) {
+			return
+		}
+		defer func() { <-slots }()
+		log(v)
+	}
+}
 
 func (p Proxy) serveTCP(l net.Listener, inflightRequests, connections chan struct{}) error {
+	p.QueryLog = limitTCPLog(p.QueryLog)
+	p.ErrorLog = limitTCPLog(p.ErrorLog)
 	bpool := &sync.Pool{
 		New: func() any {
 			return new(tcpBuf)
@@ -50,8 +70,9 @@ func (p Proxy) serveTCP(l net.Listener, inflightRequests, connections chan struc
 			continue
 		}
 		go func() {
-			defer func() { <-connections }()
-			if err := p.serveTCPConn(c, inflightRequests, bpool); !errors.Is(err, errTCPIdle) {
+			err := p.serveTCPConn(c, inflightRequests, bpool)
+			<-connections
+			if err != nil && !errors.Is(err, errTCPIdle) {
 				p.logErr(err)
 			}
 		}()
@@ -59,11 +80,11 @@ func (p Proxy) serveTCP(l net.Listener, inflightRequests, connections chan struc
 }
 
 func (p Proxy) serveTCPConn(c net.Conn, inflightRequests chan struct{}, bpool *sync.Pool) error {
-	// Close the socket before waiting for workers. Keep the connection budget
-	// until the last worker exits, including any synchronous log callback.
-	var workers sync.WaitGroup
-	defer workers.Wait()
+	// Outstanding lookups keep their own inflight slots until they return.
+	// Closing a connection must not wait for a resolver or a log callback.
+	connCtx, cancelConn := context.WithCancel(context.Background())
 	defer c.Close()
+	defer cancelConn()
 	localAddr := c.LocalAddr()
 	remoteAddr := c.RemoteAddr()
 	localIP := addrIP(localAddr)
@@ -74,19 +95,9 @@ func (p Proxy) serveTCPConn(c net.Conn, inflightRequests chan struct{}, bpool *s
 	pending := make(chan struct{}, maxTCPPipelinedRequests)
 
 	for {
-		// A full pipeline may be waiting on a synchronous logging callback.
-		// Bound that wait so the socket can still close.
-		if !tryAcquireRequest(pending) {
-			select {
-			case pending <- struct{}{}:
-			case <-time.After(max(tcpClientReadTimeout, p.Timeout)):
-				return errors.New("TCP pipeline wait timed out")
-			}
-		}
-		_ = c.SetReadDeadline(time.Now().Add(tcpClientReadTimeout))
-		buf, err := readTCP(c)
+		buf, err := p.readTCP(connCtx, c, pending)
 		if err != nil {
-			if err == io.EOF {
+			if err == io.EOF || connCtx.Err() != nil {
 				return nil
 			}
 			return fmt.Errorf("TCP read: %w", err)
@@ -96,9 +107,8 @@ func (p Proxy) serveTCPConn(c net.Conn, inflightRequests chan struct{}, bpool *s
 		}
 		qsize := len(buf)
 		start := time.Now()
-		workers.Go(func() {
-			defer func() { <-pending }()
-			var err error
+		go func() {
+			var err, parseErr error
 			var rsize int
 			var ri resolver.ResolveInfo
 			var q query.Query
@@ -119,6 +129,9 @@ func (p Proxy) serveTCPConn(c net.Conn, inflightRequests chan struct{}, bpool *s
 					err = fmt.Errorf("panic: %v: %s", r, string(stackBuf))
 				}
 				release()
+				<-pending
+				duration := time.Since(start)
+				p.logErr(parseErr)
 				p.logQuery(QueryInfo{
 					SourceIP:          sourceIP,
 					RemotePort:        remotePort,
@@ -129,7 +142,7 @@ func (p Proxy) serveTCPConn(c net.Conn, inflightRequests chan struct{}, bpool *s
 					Name:              q.Name,
 					QuerySize:         qsize,
 					ResponseSize:      rsize,
-					Duration:          time.Since(start),
+					Duration:          duration,
 					Profile:           ri.Profile,
 					FromCache:         ri.FromCache,
 					UpstreamTransport: ri.Transport,
@@ -138,18 +151,23 @@ func (p Proxy) serveTCPConn(c net.Conn, inflightRequests chan struct{}, bpool *s
 			}()
 
 			q, err = query.New(buf, sourceIP, localIP)
-			parseErr := err
+			parseErr = err
 			if err != nil {
 				// Malformed query: reply with FORMERR and skip upstream resolution.
 				rsize = replyRCode(dnsmessage.RCodeFormatError, q, rbuf)
 			} else {
-				ctx := context.Background()
+				ctx := connCtx
 				if p.Timeout > 0 {
 					var cancel context.CancelFunc
 					ctx, cancel = context.WithTimeout(ctx, p.Timeout)
 					defer cancel()
 				}
-				if rsize, ri, err = p.Resolve(ctx, q, rbuf); err != nil || rsize <= 0 || rsize > maxTCPSize {
+				rsize, ri, err = p.Resolve(ctx, q, rbuf)
+				if canceled := connCtx.Err(); canceled != nil {
+					err = canceled
+					return
+				}
+				if err != nil || rsize <= 0 || rsize > maxTCPSize {
 					rsize = replyRCode(dnsmessage.RCodeServerFailure, q, rbuf)
 				}
 			}
@@ -166,36 +184,63 @@ func (p Proxy) serveTCPConn(c net.Conn, inflightRequests chan struct{}, bpool *s
 				werr = io.ErrShortWrite
 			}
 			if werr != nil {
+				cancelConn()
 				_ = c.Close()
 			}
 			<-writer
-			if parseErr != nil {
-				p.logErr(parseErr)
-			}
 			if err == nil {
 				err = werr
 			} else if werr != nil {
 				err = fmt.Errorf("%v (write: %w)", err, werr)
 			}
-		})
+		}()
 	}
 }
 
-func readTCP(r io.Reader) ([]byte, error) {
+func (p Proxy) readTCP(ctx context.Context, c net.Conn, pending chan struct{}) ([]byte, error) {
+	// A reply can wait for resolution and then for all the serialized writes.
+	deadline := time.Now().Add(max(tcpClientReadTimeout, p.Timeout))
+	deadline = deadline.Add(maxTCPPipelinedRequests * tcpClientWriteTimeout)
+
+	// Read just the length even when the pipeline is full so that EOF can
+	// promptly cancel outstanding lookups. Defer allocation until admission.
 	var header [2]byte
-	if n, err := io.ReadFull(r, header[:]); err != nil {
+	for {
+		_ = c.SetReadDeadline(time.Now().Add(tcpClientReadTimeout))
+		n, err := io.ReadFull(c, header[:])
+		if err == nil {
+			break
+		}
 		// Only a timeout between frames is a normal idle close.
 		var netErr net.Error
-		if n == 0 && errors.As(err, &netErr) && netErr.Timeout() {
+		if n != 0 || !errors.As(err, &netErr) || !netErr.Timeout() {
+			return nil, err
+		}
+		if len(pending) == 0 {
 			return nil, fmt.Errorf("%w: %w", errTCPIdle, err)
 		}
-		return nil, err
+		if !time.Now().Before(deadline) {
+			return nil, errTCPPipelineTimeout
+		}
 	}
 	size := binary.BigEndian.Uint16(header[:])
 	if size <= 14 {
 		return nil, fmt.Errorf("query too small: %d", size)
 	}
+	if !tryAcquireRequest(pending) {
+		select {
+		case pending <- struct{}{}:
+			_ = c.SetReadDeadline(time.Now().Add(tcpClientReadTimeout))
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Until(deadline)):
+			return nil, errTCPPipelineTimeout
+		}
+	}
 	buf := make([]byte, size)
-	_, err := io.ReadFull(r, buf)
+	_, err := io.ReadFull(c, buf)
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
 	return buf, err
 }

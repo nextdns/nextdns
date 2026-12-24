@@ -64,7 +64,8 @@ type Proxy struct {
 	// receive SERVFAIL and TCP requests close the requesting connection.
 	MaxInflightRequests uint
 
-	// QueryLog specifies an optional log function called for each received query.
+	// QueryLog specifies an optional log function for received queries. TCP
+	// drops log entries when too many callbacks are still running.
 	QueryLog func(QueryInfo)
 
 	// InfoLog specifies an option log function called when some actions are
@@ -72,7 +73,7 @@ type Proxy struct {
 	InfoLog func(string)
 
 	// ErrorLog specifies an optional log function for errors. If not set,
-	// errors are not reported.
+	// errors are not reported. TCP bounds concurrent callbacks as for QueryLog.
 	ErrorLog func(error)
 }
 
