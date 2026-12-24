@@ -102,11 +102,8 @@ func (p Proxy) serveTCPConn(c net.Conn, inflightRequests chan struct{}, bpool *s
 	finished := make(chan struct{}, maxTCPPipelinedRequests)
 	var queue [][]byte
 	var active, queuedBytes int
-	// A stalled pipeline gets time for resolution and all serialized writes.
-	deadline := time.Now().Add(max(tcpClientReadTimeout, p.Timeout))
-	wait := time.Until(deadline.Add(maxTCPPipelinedRequests * tcpClientWriteTimeout))
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
+	var timer *time.Timer
+	var pipelineTimeout <-chan time.Time
 	for {
 		var buf []byte
 		select {
@@ -135,19 +132,32 @@ func (p Proxy) serveTCPConn(c net.Conn, inflightRequests chan struct{}, bpool *s
 		case <-finished:
 			active--
 			if len(queue) == 0 {
-				if active == 0 {
+				if pipelineTimeout != nil {
 					timer.Stop()
+					pipelineTimeout = nil
 				}
 				continue
 			}
 			buf, queue[0] = queue[0], nil
 			queue = queue[1:]
 			queuedBytes -= len(buf)
-		case <-timer.C:
+		case <-pipelineTimeout:
 			return errTCPPipelineTimeout
 		}
 		active++
-		timer.Reset(wait)
+		// Only a full pipeline can stall admission. Allow time for resolution
+		// and all serialized writes before closing a stalled connection.
+		if active == maxTCPPipelinedRequests {
+			deadline := time.Now().Add(max(tcpClientReadTimeout, p.Timeout))
+			wait := time.Until(deadline.Add(maxTCPPipelinedRequests * tcpClientWriteTimeout))
+			if timer == nil {
+				timer = time.NewTimer(wait)
+				defer timer.Stop()
+			} else {
+				timer.Reset(wait)
+			}
+			pipelineTimeout = timer.C
+		}
 		if !tryAcquireRequest(inflightRequests) {
 			return errTooManyInflightRequests
 		}

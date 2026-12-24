@@ -172,6 +172,40 @@ func testTCPDisconnect(t *testing.T, next []byte) {
 	})
 }
 
+func TestServeTCPConn_PartialPipelineHasNoTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const wait = tcpClientReadTimeout + maxTCPPipelinedRequests*tcpClientWriteTimeout
+		r := newGatedTCPResolver(t)
+		slots := make(chan struct{}, maxTCPPipelinedRequests)
+		client, done := serveTestTCP(Proxy{Upstream: r}, slots)
+		defer client.Close()
+		defer close(r.resume)
+		sendTestQuery(t, client, 1)
+		ctx := <-r.started
+		time.Sleep(wait + time.Second)
+		if ctx.Err() != nil {
+			t.Fatal("pipeline timeout canceled a lone lookup")
+		}
+
+		// Fill the pipeline, then free one slot to disarm the watchdog.
+		for i := 2; i <= cap(slots); i++ {
+			sendTestQuery(t, client, uint16(i))
+			<-r.started
+		}
+		r.resume <- struct{}{}
+		readTestResponse(t, client)
+		time.Sleep(wait + time.Second)
+		for range cap(slots) - 1 {
+			r.resume <- struct{}{}
+			readTestResponse(t, client)
+		}
+		client.Close()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestServeTCPConn_PipelineTimeouts(t *testing.T) {
 	const wait = tcpClientReadTimeout + maxTCPPipelinedRequests*tcpClientWriteTimeout
 	frame := tcpTestQuery(t, maxTCPPipelinedRequests+1)
