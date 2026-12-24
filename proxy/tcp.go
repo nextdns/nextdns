@@ -26,9 +26,11 @@ const tcpClientWriteTimeout = 10 * time.Second
 const maxTCPPipelinedRequests = 4
 const maxTCPConnections = 128
 const maxTCPLogCallbacks = 32
+const maxTCPQueuedRequests = 32
 
 var errTCPIdle = errors.New("idle TCP connection")
 var errTCPPipelineTimeout = errors.New("TCP pipeline wait timed out")
+var errTCPQueueFull = errors.New("TCP query queue full")
 
 // Log in the existing worker after releasing its slots. Limit the number of
 // workers a slow sink can retain, independently for query and error logs.
@@ -92,16 +94,60 @@ func (p Proxy) serveTCPConn(c net.Conn, inflightRequests chan struct{}, bpool *s
 	localPort := addrPort(localAddr)
 	remotePort := addrPort(remoteAddr)
 	writer := make(chan struct{}, 1)
-	pending := make(chan struct{}, maxTCPPipelinedRequests)
 
+	// Keep reading while all workers are busy so a disconnect can cancel
+	// outstanding lookups, even in the middle of another frame.
+	frames := make(chan tcpFrame)
+	go readTCPFrames(connCtx, c, frames)
+	finished := make(chan struct{}, maxTCPPipelinedRequests)
+	var queue [][]byte
+	var active, queuedBytes int
+	// A stalled pipeline gets time for resolution and all serialized writes.
+	deadline := time.Now().Add(max(tcpClientReadTimeout, p.Timeout))
+	wait := time.Until(deadline.Add(maxTCPPipelinedRequests * tcpClientWriteTimeout))
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
 	for {
-		buf, err := p.readTCP(connCtx, c, pending)
-		if err != nil {
-			if err == io.EOF || connCtx.Err() != nil {
-				return nil
+		var buf []byte
+		select {
+		case <-connCtx.Done():
+			return nil
+		case frame := <-frames:
+			if frame.err != nil {
+				if frame.err == io.EOF || connCtx.Err() != nil {
+					return nil
+				}
+				if active > 0 && errors.Is(frame.err, errTCPIdle) {
+					continue
+				}
+				return fmt.Errorf("TCP read: %w", frame.err)
 			}
-			return fmt.Errorf("TCP read: %w", err)
+			buf = frame.buf
+			if active == maxTCPPipelinedRequests {
+				// Bound both queue length and aggregate payload on small routers.
+				if len(queue) == maxTCPQueuedRequests || queuedBytes+len(buf) > maxTCPSize {
+					return errTCPQueueFull
+				}
+				queue = append(queue, buf)
+				queuedBytes += len(buf)
+				continue
+			}
+		case <-finished:
+			active--
+			if len(queue) == 0 {
+				if active == 0 {
+					timer.Stop()
+				}
+				continue
+			}
+			buf, queue[0] = queue[0], nil
+			queue = queue[1:]
+			queuedBytes -= len(buf)
+		case <-timer.C:
+			return errTCPPipelineTimeout
 		}
+		active++
+		timer.Reset(wait)
 		if !tryAcquireRequest(inflightRequests) {
 			return errTooManyInflightRequests
 		}
@@ -129,7 +175,7 @@ func (p Proxy) serveTCPConn(c net.Conn, inflightRequests chan struct{}, bpool *s
 					err = fmt.Errorf("panic: %v: %s", r, string(stackBuf))
 				}
 				release()
-				<-pending
+				finished <- struct{}{}
 				duration := time.Since(start)
 				p.logErr(parseErr)
 				p.logQuery(QueryInfo{
@@ -197,45 +243,39 @@ func (p Proxy) serveTCPConn(c net.Conn, inflightRequests chan struct{}, bpool *s
 	}
 }
 
-func (p Proxy) readTCP(ctx context.Context, c net.Conn, pending chan struct{}) ([]byte, error) {
-	// A reply can wait for resolution and then for all the serialized writes.
-	deadline := time.Now().Add(max(tcpClientReadTimeout, p.Timeout))
-	deadline = deadline.Add(maxTCPPipelinedRequests * tcpClientWriteTimeout)
+type tcpFrame struct {
+	buf []byte
+	err error
+}
 
-	// Read just the length even when the pipeline is full so that EOF can
-	// promptly cancel outstanding lookups. Defer allocation until admission.
-	var header [2]byte
+func readTCPFrames(ctx context.Context, c net.Conn, frames chan<- tcpFrame) {
 	for {
-		_ = c.SetReadDeadline(time.Now().Add(tcpClientReadTimeout))
-		n, err := io.ReadFull(c, header[:])
-		if err == nil {
-			break
+		buf, err := readTCP(c)
+		select {
+		case frames <- tcpFrame{buf, err}:
+		case <-ctx.Done():
+			return
 		}
+		if err != nil && !errors.Is(err, errTCPIdle) {
+			return
+		}
+	}
+}
+
+func readTCP(c net.Conn) ([]byte, error) {
+	var header [2]byte
+	_ = c.SetReadDeadline(time.Now().Add(tcpClientReadTimeout))
+	if n, err := io.ReadFull(c, header[:]); err != nil {
 		// Only a timeout between frames is a normal idle close.
 		var netErr net.Error
-		if n != 0 || !errors.As(err, &netErr) || !netErr.Timeout() {
-			return nil, err
-		}
-		if len(pending) == 0 {
+		if n == 0 && errors.As(err, &netErr) && netErr.Timeout() {
 			return nil, fmt.Errorf("%w: %w", errTCPIdle, err)
 		}
-		if !time.Now().Before(deadline) {
-			return nil, errTCPPipelineTimeout
-		}
+		return nil, err
 	}
 	size := binary.BigEndian.Uint16(header[:])
 	if size <= 14 {
 		return nil, fmt.Errorf("query too small: %d", size)
-	}
-	if !tryAcquireRequest(pending) {
-		select {
-		case pending <- struct{}{}:
-			_ = c.SetReadDeadline(time.Now().Add(tcpClientReadTimeout))
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(time.Until(deadline)):
-			return nil, errTCPPipelineTimeout
-		}
 	}
 	buf := make([]byte, size)
 	_, err := io.ReadFull(c, buf)

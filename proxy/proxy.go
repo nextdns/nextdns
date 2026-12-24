@@ -56,8 +56,8 @@ type Proxy struct {
 	// with NXDOMAIN.
 	BogusPriv bool
 
-	// Timeout defines the maximum allowed time allowed for a request before
-	// being cancelled.
+	// Timeout limits resolution once a request is admitted. Time waiting
+	// in a TCP connection's queue does not count toward this limit.
 	Timeout time.Duration
 
 	// Maximum number of inflight requests. At the limit, further UDP requests
@@ -187,6 +187,10 @@ func (p Proxy) Resolve(ctx context.Context, q query.Query, buf []byte) (n int, i
 	}
 
 	if q.RecursionDesired && p.DiscoveryResolver != nil && (n <= 0 || isNXDomain(buf[:n])) {
+		// Discovery may issue its own DNS queries and cannot observe ctx.
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return n, i, err
+		}
 		if _n, _i, _err := hostsResolve(p.DiscoveryResolver, q, buf); _err == nil {
 			return _n, _i, nil
 		}

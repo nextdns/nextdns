@@ -118,6 +118,22 @@ func TestServeTCPConn_QuerySlotLifetime(t *testing.T) {
 }
 
 func TestServeTCP_DisconnectCancelsLookups(t *testing.T) {
+	frame := tcpTestQuery(t, maxTCPPipelinedRequests+1)
+	for _, tt := range []struct {
+		name string
+		next []byte
+	}{
+		{name: "between frames"},
+		{name: "next length", next: frame[:2]},
+		{name: "partial next query", next: frame[:3]},
+		{name: "complete next query", next: frame},
+		{name: "queued query and next length", next: append(frame, frame[:2]...)},
+	} {
+		t.Run(tt.name, func(t *testing.T) { testTCPDisconnect(t, tt.next) })
+	}
+}
+
+func testTCPDisconnect(t *testing.T, next []byte) {
 	synctest.Test(t, func(t *testing.T) {
 		r := newGatedTCPResolver(t)
 		p := Proxy{Upstream: r} // No request timeout.
@@ -131,6 +147,12 @@ func TestServeTCP_DisconnectCancelsLookups(t *testing.T) {
 			sendTestQuery(t, client, uint16(i))
 		}
 		synctest.Wait()
+		if len(next) > 0 {
+			if _, err := client.Write(next); err != nil {
+				close(r.resume)
+				t.Fatal(err)
+			}
+		}
 		client.Close()
 		synctest.Wait()
 		if len(connections) != 0 || len(slots) != cap(slots) {
@@ -147,6 +169,43 @@ func TestServeTCP_DisconnectCancelsLookups(t *testing.T) {
 			t.Fatal("canceled lookups retained slots after returning")
 		}
 	})
+}
+
+func TestServeTCPConn_QueueLimit(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		frames int
+		size   int
+		want   error
+	}{
+		{"count", maxTCPQueuedRequests + 1, 32, errTCPQueueFull},
+		{"bytes", 2, maxTCPSize/2 + 1, errTCPQueueFull},
+		{"stalled", 1, maxTCPSize, errTCPPipelineTimeout},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newGatedTCPResolver(t)
+				defer close(r.resume)
+				slots := make(chan struct{}, maxTCPPipelinedRequests)
+				client, done := serveTestTCP(Proxy{Upstream: r}, slots)
+				defer client.Close()
+				for i := range cap(slots) {
+					sendTestQuery(t, client, uint16(i))
+					<-r.started
+				}
+				frame := make([]byte, tt.size+2)
+				binary.BigEndian.PutUint16(frame, uint16(tt.size))
+				for range tt.frames {
+					if _, err := client.Write(frame); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := <-done; !errors.Is(err, tt.want) {
+					t.Fatalf("want %v, got %v", tt.want, err)
+				}
+			})
+		})
+	}
 }
 
 func readTestResponse(t *testing.T, c net.Conn) uint16 {
@@ -173,36 +232,43 @@ func TestServeTCPConn_Pipeline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := newGatedTCPResolver(t)
 		p := Proxy{Upstream: r, Timeout: 30 * time.Second}
-		slots := make(chan struct{}, maxTCPPipelinedRequests)
+		// Leave room in the shared budget so only the TCP pipeline gates admission.
+		const last = maxTCPPipelinedRequests + 2
+		slots := make(chan struct{}, last)
 		client, done := serveTestTCP(p, slots)
 		defer client.Close()
-		for i := 1; i <= cap(slots); i++ {
+		for i := 1; i <= maxTCPPipelinedRequests; i++ {
 			sendTestQuery(t, client, uint16(i))
 			<-r.started
 		}
-		last := uint16(cap(slots) + 1)
-		frame := tcpTestQuery(t, last)
-		sent := make(chan error, 1)
-		go func() { _, err := client.Write(frame); sent <- err }()
+		sendTestQuery(t, client, last-1)
+		sendTestQuery(t, client, last)
 		synctest.Wait()
-		select {
-		case <-sent:
-			t.Fatal("read beyond pipeline limit")
-		default:
+		if len(r.started) != 0 || len(slots) != maxTCPPipelinedRequests {
+			t.Error("queued frame started a fifth lookup")
 		}
 		// All four lookups finish just before the request deadline. The client
 		// resumes reading after that deadline, within the first write window.
 		time.Sleep(29 * time.Second)
 		close(r.resume)
-		time.Sleep(2 * time.Second)
-		seen := map[uint16]bool{readTestResponse(t, client): true}
-		if err := <-sent; err != nil {
-			t.Fatal(err)
+		time.Sleep(tcpClientWriteTimeout - time.Second)
+		if len(r.started) != 0 {
+			t.Error("queued lookup started before a reply drained")
 		}
-		for i := 1; i < int(last); i++ {
+		seen := make(map[uint16]bool)
+		for i := range last {
 			// Each serialized write gets its own deadline.
-			time.Sleep(tcpClientWriteTimeout - time.Second)
+			if i > 0 {
+				time.Sleep(tcpClientWriteTimeout - time.Second)
+			}
 			seen[readTestResponse(t, client)] = true
+			if i < last-maxTCPPipelinedRequests {
+				<-r.started
+				synctest.Wait()
+				if len(r.started) != 0 {
+					t.Error("one reply admitted multiple queued lookups")
+				}
+			}
 		}
 		for id := uint16(1); id <= last; id++ {
 			if !seen[id] {

@@ -14,6 +14,17 @@ nextdns completion zsh  > "${fpath[1]}/_nextdns"
 nextdns completion fish > ~/.config/fish/completions/nextdns.fish
 ```
 
+### TCP query limits
+
+The proxy accepts up to 128 TCP connections across all listeners. Each
+connection can process four queries at once. If more queries arrive, the
+proxy queues up to 32 additional queries totaling at most 65,535 payload
+bytes. Exceeding either queue limit closes that connection.
+
+Queued queries and idle connections do not count toward
+`-max-inflight-requests`. The `-timeout` setting applies when resolution
+starts. Disconnecting cancels outstanding lookups and discards queued queries.
+
 ### Cache diagnostics
 
 Use `nextdns cache-stats` for cache diagnostics. The `cache-keys` command has been
