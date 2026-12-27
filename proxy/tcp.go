@@ -236,7 +236,7 @@ func (p Proxy) serveTCPConn(ctx context.Context, c net.Conn, inflightRequests ch
 					err = canceled
 					return
 				}
-				if err != nil || rsize <= 0 || rsize > maxTCPSize {
+				if !hasResponse(rsize, ri, err) {
 					rsize = replyRCode(dnsmessage.RCodeServerFailure, q, rbuf)
 				}
 			}

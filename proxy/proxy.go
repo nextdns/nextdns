@@ -197,6 +197,13 @@ func (p Proxy) resolve(ctx context.Context, timeout time.Duration, q query.Query
 	return n, i, err
 }
 
+// hasResponse reports whether the n bytes written by resolve are a response for
+// the client. An error alone does not mean there is none: on upstream failure,
+// the resolver falls back on the expired cache entry when there is one.
+func hasResponse(n int, i resolver.ResolveInfo, err error) bool {
+	return n > 0 && n <= maxTCPSize && (err == nil || i.FromCache)
+}
+
 func (p Proxy) maxInflightRequests() int {
 	if p.MaxInflightRequests == 0 {
 		return defaultMaxInflightRequests

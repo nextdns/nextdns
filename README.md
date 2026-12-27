@@ -25,6 +25,18 @@ Queued queries and idle connections do not count toward
 `-max-inflight-requests`. The `-timeout` setting applies when resolution
 starts. Disconnecting cancels outstanding lookups and discards queued queries.
 
+### Expired cache entries
+
+When the cache is enabled, an expired response is only used if the upstream
+fails: it does not answer before `-timeout`, it returns an error, or
+`-max-inflight-upstream-requests` is reached. The response is sent with a TTL of
+at most 30 seconds, or `-max-ttl` if lower, and the upstream is tried again on the
+next query.
+
+Responses cached more than 3 days ago, or before the last known change of the
+NextDNS profile, are not used. Clients get a SERVFAIL when there is no usable
+response.
+
 ### Cache diagnostics
 
 Use `nextdns cache-stats` for cache diagnostics. The `cache-keys` command has been
