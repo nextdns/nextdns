@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/nextdns/nextdns/resolver/query"
 )
 
 // testTTL returns the TTL of the only answer of the message returned by
@@ -150,5 +152,38 @@ func TestDNS53UpstreamFailureFallback(t *testing.T) {
 				t.Fatalf("TTL = %d, want 30", testTTL(buf[:n]))
 			}
 		})
+	}
+}
+
+// mapCache is a Cacher which, unlike staticCache, takes the key into account.
+type mapCache map[uint64]*cacheValue
+
+func (c mapCache) Get(key uint64) (*cacheValue, bool) {
+	v, found := c[key]
+	return v, found
+}
+
+func (c mapCache) Set(key uint64, v *cacheValue) { c[key] = v }
+
+// An expired response may only be used for the profile it was received for, as
+// another profile may block the name.
+func TestDOHFallbackIsIsolatedPerProfile(t *testing.T) {
+	const cachedURL, otherURL = "https://resolver.test/abc123", "https://resolver.test/def456"
+	q, cached := cachedTestQuery(t)
+	cache := mapCache{}
+	cache.Set(cacheKey{cachedURL, q.Class, q.Type, q.Name}.Hash(), &cacheValue{time: time.Now().Add(-time.Hour), msg: cached})
+	failed := roundTripperFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("upstream failure") })
+	for url, wantFallback := range map[string]bool{cachedURL: true, otherURL: false} {
+		r := DOH{
+			GetProfileURL: func(query.Query) (string, string) { return url, "" },
+			Cache:         cache,
+		}
+		n, info, err := r.resolve(context.Background(), q, make([]byte, 512), failed, newRequestLimiter(1))
+		if err == nil {
+			t.Fatalf("%s: resolve() error = nil, want the upstream error", url)
+		}
+		if got := n > 0 && info.FromCache; got != wantFallback {
+			t.Fatalf("%s: resolve() = n %d, FromCache %v; want fallback %v", url, n, info.FromCache, wantFallback)
+		}
 	}
 }
