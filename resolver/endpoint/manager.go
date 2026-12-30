@@ -47,6 +47,17 @@ type Manager struct {
 	// working endpoint.
 	InitEndpoint Endpoint
 
+	// Fallback may select one endpoint without probing it after all providers fail.
+	Fallback func() Endpoint
+
+	// If set, FallbackOnError must match at least one probe error in this test
+	// before Fallback can run. It runs as each probe fails, possibly concurrently.
+	FallbackOnError func(error) bool
+
+	// CanUse is checked before each query. If it rejects the active endpoint,
+	// use InitEndpoint while a background test refreshes the selection.
+	CanUse func(Endpoint) bool
+
 	// ErrorThreshold is the number of consecutive errors with a endpoint
 	// requires to trigger a test to fallback on another endpoint. If zero,
 	// DefaultErrorThreshold is used.
@@ -72,8 +83,11 @@ type Manager struct {
 	// OnChange is called whenever the active endpoint changes.
 	OnChange func(e Endpoint)
 
-	// OnConnect is called whenever an endpoint connects (for connected
-	// endpoints).
+	// OnTLSVerified runs as soon as a DoH handshake succeeds, before HTTP
+	// response headers arrive. It may run concurrently and must not block.
+	OnTLSVerified func()
+
+	// OnConnect reports connection details when the round trip returns.
 	OnConnect func(*ConnectInfo)
 
 	// OnError is called each time a test on e failed, forcing Manager to
@@ -163,17 +177,24 @@ func (m *Manager) testLocked(ctx context.Context) error {
 	return nil
 }
 
-// findBestEndpointLocked selects the first healthy endpoint in provider order. If
-// no endpoint is healthy, the first available endpoint is returned, regardless
-// of its health.
+// findBestEndpointLocked selects the first healthy endpoint in provider order.
+// If none are healthy, use the configured fallback or retry the first endpoint.
 func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, error) {
 	m.debug("Finding best endpoint")
 	var firstEndpoint Endpoint
+	var fallbackMatched atomic.Bool
 	for i, p := range m.Providers {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		m.debugf("Provider %s", p)
+		// Discovery can establish the first verified DoH connection before
+		// the manager has an active endpoint.
+		if source, ok := p.(*SourceHTTPSSVCProvider); ok {
+			if doh, ok := source.Source.(*DOHEndpoint); ok {
+				doh.setConnectHooks(m.OnConnect, m.OnTLSVerified)
+			}
+		}
 		// Leave time to try later providers if discovery stalls.
 		discoveryCtx, cancel := context.WithTimeout(ctx, endpointProbeTimeout)
 		endpoints, err := p.GetEndpoints(discoveryCtx)
@@ -195,13 +216,27 @@ func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, e
 		if firstEndpoint == nil && len(endpoints) > 0 {
 			firstEndpoint = endpoints[0]
 		}
+		laterProviders := len(m.Providers) - i - 1
+		if m.Fallback != nil {
+			laterProviders++
+		}
 		for len(endpoints) > 0 {
-			n := probeBatchSize(ctx, endpoints, len(m.Providers)-i-1)
-			ae, err := m.probeLocked(ctx, endpoints[:n])
+			n := probeBatchSize(ctx, endpoints, laterProviders)
+			ae, err := m.probeLocked(ctx, endpoints[:n], &fallbackMatched)
 			if err != nil || ae != nil {
 				return ae, err
 			}
 			endpoints = endpoints[n:]
+		}
+	}
+	if m.Fallback != nil && (m.FallbackOnError == nil || fallbackMatched.Load()) {
+		if e := m.Fallback(); e != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			ae := m.newActiveEndpointLocked(e)
+			ae.recordTest(false)
+			return ae, nil
 		}
 	}
 	if firstEndpoint == nil {
@@ -228,7 +263,7 @@ func probeBatchSize(ctx context.Context, endpoints []Endpoint, laterProviders in
 	return max(1, n)
 }
 
-func (m *Manager) probeLocked(ctx context.Context, endpoints []Endpoint) (selected *activeEnpoint, err error) {
+func (m *Manager) probeLocked(ctx context.Context, endpoints []Endpoint, fallbackMatched *atomic.Bool) (selected *activeEnpoint, err error) {
 	type probe struct {
 		active *activeEnpoint
 		result chan error
@@ -259,10 +294,19 @@ func (m *Manager) probeLocked(ctx context.Context, endpoints []Endpoint) (select
 		}
 		result := make(chan error, 1)
 		probes = append(probes, probe{ae, result})
+		run := func() {
+			err := tester(probeCtx, TestDomain)
+			// A later probe can shorten the active fallback window while
+			// we are still waiting for a preferred endpoint.
+			if err != nil && m.FallbackOnError != nil && m.FallbackOnError(err) {
+				fallbackMatched.Store(true)
+			}
+			result <- err
+		}
 		if len(endpoints) == 1 {
-			result <- tester(probeCtx, TestDomain)
+			run()
 		} else {
-			go func() { result <- tester(probeCtx, TestDomain) }()
+			go run()
 		}
 	}
 
@@ -330,7 +374,7 @@ func (m *Manager) newActiveEndpointLocked(e Endpoint) (ae *activeEnpoint) {
 			// Used in unit test to provide fake transport.
 			doh.transport = m.testNewTransport(doh)
 		}
-		doh.setOnConnect(m.OnConnect)
+		doh.setConnectHooks(m.OnConnect, m.OnTLSVerified)
 	}
 	return ae
 }
@@ -483,6 +527,14 @@ func (e *activeEnpoint) do(action func(e Endpoint) error) error {
 	if e.shouldTest() {
 		// Perform an opportunistic test.
 		e.test()
+	}
+	// A background retest may still be in flight when temporary permission
+	// expires. Never send another query to that endpoint while waiting.
+	if m := e.manager; m.CanUse != nil && !m.CanUse(e.Endpoint) {
+		if m.InitEndpoint == nil {
+			return errors.New("active endpoint no longer permitted")
+		}
+		return action(m.InitEndpoint)
 	}
 	if err := action(e.Endpoint); err != nil {
 		// Local admission and client disconnects say nothing about endpoint health.

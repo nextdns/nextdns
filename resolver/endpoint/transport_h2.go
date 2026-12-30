@@ -59,15 +59,7 @@ func newTransportH2(e *DOHEndpoint, addrs []string) http.RoundTripper {
 	runtime.SetFinalizer(t, func(t *http.Transport) {
 		t.CloseIdleConnections()
 	})
-	t = roundTripperConnectTracer{
-		RoundTripper: t,
-		OnConnect: func(ci *ConnectInfo) {
-			if onConnect := e.getOnConnect(); onConnect != nil {
-				onConnect(ci)
-			}
-		},
-	}
-	return t
+	return roundTripperConnectTracer{RoundTripper: t, endpoint: e}
 }
 
 func (t transport) RoundTrip(req *http.Request) (*http.Response, error) {

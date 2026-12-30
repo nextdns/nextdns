@@ -29,6 +29,7 @@ type Config struct {
 	DiscoveryDNS                string
 	MDNS                        string
 	DetectCaptivePortals        bool
+	DisableUnsecureDNSFallback  bool
 	BogusPriv                   bool
 	UseHosts                    bool
 	Timeout                     time.Duration
@@ -176,11 +177,25 @@ func (c *Config) flagSet(cmd string) flagSet {
 			"Use \"all\" to listen on all interface or an interface name to limit mDNS on a\n"+
 			"specific network interface. Use \"disabled\" to disable mDNS altogether.")
 	fs.BoolVar(&c.DetectCaptivePortals, "detect-captive-portals", false,
-		"Automatic detection of captive portals and fallback on system DNS to\n"+
-			"allow the connection to establish.\n"+
+		"Allow plaintext DNS whenever DoH is unavailable, for example to sign\n"+
+			"in to a captive portal. Disabled by default.\n"+
 			"\n"+
-			"Beware that enabling this feature can allow an attacker to force nextdns\n"+
-			"to disable DoH and leak unencrypted DNS traffic.")
+			"By default, plaintext fallback is limited to clock recovery during\n"+
+			"the first ten minutes after startup. All DoH endpoints must fail, a\n"+
+			"probe must report a certificate that is not yet valid, and the clock\n"+
+			"must predate the embedded build time. Recovery stops when the clock\n"+
+			"reaches that time, the certificate becomes valid, or DoH connects.\n"+
+			"Network changes do not restart the window. Builds without a timestamp\n"+
+			"skip clock recovery.\n"+
+			"\n"+
+			"Either mode lets the network read ordinary client queries and alter\n"+
+			"answers while plaintext fallback is active.")
+	fs.BoolVar(&c.DisableUnsecureDNSFallback, "disable-unsecure-dns-fallback", false,
+		"Disable all plaintext DNS fallback for NextDNS. Defaults to false.\n"+
+			"This overrides -detect-captive-portals and disables clock recovery.\n"+
+			"Routers without a battery-backed clock may lose both DNS and time\n"+
+			"sync at startup if they need DNS to find their NTP server.\n"+
+			"Encrypted DoH failover and configured forwarders are unaffected.")
 	fs.BoolVar(new(bool), "hardened-privacy", false, "Deprecated.")
 	fs.BoolVar(&c.BogusPriv, "bogus-priv", true,
 		"Bogus private reverse lookups.\n"+

@@ -277,8 +277,6 @@ func run(args []string) error {
 		})
 	}
 
-	var startupUnix atomic.Int64
-	startupUnix.Store(time.Now().UnixNano())
 	p.resolver = &resolver.DNS{
 		MaxInflightRequests: c.MaxInflightUpstreamRequests,
 		DOH: resolver.DOH{
@@ -286,18 +284,7 @@ func run(args []string) error {
 				"User-Agent": []string{fmt.Sprintf("nextdns-cli/%s (%s; %s; %s)", version, platform, runtime.GOARCH, host.InitType())},
 			},
 		},
-		Manager: nextdnsEndpointManager(log, c.Debug, func() bool {
-			// Backward compat: the captive portal is now somewhat always enabled,
-			// but for those who enabled it in the past, disable the delay after which
-			// the fallback is disabled.
-			if c.DetectCaptivePortals {
-				return true
-			}
-			// Allow fallback to plain DNS for 10 minute after startup or after
-			// a change of network configuration.
-			startup := time.Unix(0, startupUnix.Load())
-			return time.Since(startup) < 10*time.Minute
-		}),
+		Manager: nextdnsEndpointManager(log, &c, host.DNS, date),
 	}
 
 	cacheSize, err := config.ParseBytes(c.CacheSize)
@@ -527,8 +514,6 @@ func run(args []string) error {
 				return
 			}
 			log.Infof("Network change detected: %s", change)
-			// Recheck the endpoint and allow captive portal fallback on the new network.
-			startupUnix.Store(time.Now().UnixNano())
 			requestRetest()
 		}, func(err error) { log.Errorf("Check network interfaces: %v", err) })
 	}
@@ -632,9 +617,9 @@ func resolvedStubConflictsWithLocalhost(stubAddrs []net.IP) bool {
 	return false
 }
 
-// nextdnsEndpointManager returns a endpoint.Manager configured to connect to
+// nextdnsEndpointManager returns an endpoint.Manager configured to connect to
 // NextDNS using different steering techniques.
-func nextdnsEndpointManager(log host.Logger, debug bool, canFallback func() bool) *endpoint.Manager {
+func nextdnsEndpointManager(log host.Logger, c *config.Config, systemDNS func() []string, buildDate string) *endpoint.Manager {
 	m := &endpoint.Manager{
 		Providers: []endpoint.Provider{
 			// Prefer unicast routing.
@@ -670,42 +655,33 @@ func nextdnsEndpointManager(log host.Logger, debug bool, canFallback func() bool
 				ci.TLSVersion)
 		},
 		OnChange: func(e endpoint.Endpoint) {
+			if e.Protocol() == endpoint.ProtocolDNS {
+				log.Warningf("DoH unavailable, falling back to plaintext DNS: %s", e)
+				return
+			}
 			log.Infof("Switching endpoint: %s", e)
 		},
 	}
-	// Fallback on system DNS and set a short min test interval for when plain
-	// DNS protocol is used so we go back on safe DoH as soon as possible. This
-	// allows automatic handling of captive portals as well as NTP / DNS
-	// inter-dependency on some routers, when NTP needs DNS to sync the time,
-	// and DoH needs time properly set to establish a TLS session.
-	m.Providers = append(m.Providers, endpoint.ProviderFunc(func(ctx context.Context) ([]endpoint.Endpoint, error) {
-		if !canFallback() {
-			// Fallback disabled.
-			return nil, nil
+	if c.Debug {
+		m.DebugLog = func(msg string) {
+			log.Debug(msg)
 		}
-		ips := host.DNS()
-		endpoints := make([]endpoint.Endpoint, 0, len(ips)+1)
-		for _, ip := range ips {
-			endpoints = append(endpoints, &endpoint.DNSEndpoint{
-				Addr: net.JoinHostPort(ip, "53"),
-			})
+	}
+	if c.DisableUnsecureDNSFallback {
+		return m
+	}
+
+	if c.DetectCaptivePortals {
+		m.Fallback = func() endpoint.Endpoint {
+			return plainDNSEndpoint(systemDNS())
 		}
-		// Add NextDNS anycast IP in case none of the system DNS works or we did
-		// not find any.
-		endpoints = append(endpoints, &endpoint.DNSEndpoint{
-			Addr: "45.90.28.0:53",
-		})
-		return endpoints, nil
-	}))
-	m.EndpointTester = func(e endpoint.Endpoint) endpoint.Tester {
-		if e.Protocol() == endpoint.ProtocolDNS {
-			// Return a tester than never fail so we are always selected as
-			// a last resort when all other endpoints failed.
-			return func(ctx context.Context, testDomain string) error {
-				return nil
-			}
+	} else {
+		built, err := time.Parse(time.RFC3339, buildDate)
+		start := time.Now()
+		if err != nil || !start.Before(built) {
+			return m
 		}
-		return nil // default tester
+		enableClockRecovery(m, systemDNS, start, built)
 	}
 	m.GetMinTestInterval = func(e endpoint.Endpoint) time.Duration {
 		if e.Protocol() == endpoint.ProtocolDNS {
@@ -713,12 +689,60 @@ func nextdnsEndpointManager(log host.Logger, debug bool, canFallback func() bool
 		}
 		return 0 // use default MinTestInterval
 	}
-	if debug {
-		m.DebugLog = func(msg string) {
-			log.Debug(msg)
-		}
-	}
 	return m
+}
+
+// A router without a battery-backed clock may need DNS to find its NTP
+// server before it can verify a DoH certificate. Never restart this window
+// on a network change, even if the system clock subsequently moves back.
+func enableClockRecovery(m *endpoint.Manager, systemDNS func() []string, start, built time.Time) {
+	// The wall-clock cutoff can only move earlier. Nil ends recovery permanently.
+	var cutoff atomic.Pointer[time.Time]
+	cutoff.Store(&built)
+	m.OnTLSVerified = func() { cutoff.Store(nil) }
+	activeCutoff := func() *time.Time {
+		// Sub uses the monotonic clock across wall-clock corrections.
+		now := time.Now()
+		until := cutoff.Load()
+		if until != nil && (now.Sub(start) >= 10*time.Minute || !now.Before(*until)) {
+			cutoff.Store(nil)
+			return nil
+		}
+		return until
+	}
+	m.CanUse = func(e endpoint.Endpoint) bool {
+		return e.Protocol() != endpoint.ProtocolDNS || activeCutoff() != nil
+	}
+	m.FallbackOnError = func(err error) bool {
+		prev := activeCutoff()
+		var future *endpoint.NotYetValidError
+		if prev == nil || !errors.As(err, &future) {
+			return false
+		}
+		// Parallel probes can finish out of order or race a verified handshake.
+		notBefore := future.NotBefore
+		for prev != nil {
+			if !notBefore.Before(*prev) || cutoff.CompareAndSwap(prev, &notBefore) {
+				return true
+			}
+			prev = cutoff.Load()
+		}
+		return false
+	}
+	m.Fallback = func() endpoint.Endpoint {
+		if activeCutoff() == nil {
+			return nil
+		}
+		return plainDNSEndpoint(systemDNS())
+	}
+}
+
+func plainDNSEndpoint(ips []string) *endpoint.DNSEndpoint {
+	ip := "45.90.28.0"
+	if len(ips) > 0 {
+		ip = ips[0]
+	}
+	return &endpoint.DNSEndpoint{Addr: net.JoinHostPort(ip, "53")}
 }
 
 func setupClientReporting(p *proxySvc, r discovery.Resolver) {
