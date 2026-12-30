@@ -47,9 +47,9 @@ type Manager struct {
 	// working endpoint.
 	InitEndpoint Endpoint
 
-	// Fallback may provide last-resort endpoints after all providers fail.
-	// It receives only probe errors from this test, in preference order.
-	Fallback func(probeErrors []error) []Endpoint
+	// Fallback may select one endpoint without probing it after all providers
+	// fail. It receives only probe errors from this test, in preference order.
+	Fallback func(probeErrors []error) Endpoint
 
 	// CanUse is checked before each query. If it rejects the active endpoint,
 	// use InitEndpoint while a background test refreshes the selection.
@@ -171,9 +171,8 @@ func (m *Manager) testLocked(ctx context.Context) error {
 	return nil
 }
 
-// findBestEndpointLocked selects the first healthy endpoint in provider order. If
-// no endpoint is healthy, the first available endpoint is returned, regardless
-// of its health.
+// findBestEndpointLocked selects the first healthy endpoint in provider order.
+// If none are healthy, use the configured fallback or retry the first endpoint.
 func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, error) {
 	m.debug("Finding best endpoint")
 	var firstEndpoint Endpoint
@@ -225,11 +224,13 @@ func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, e
 		}
 	}
 	if m.Fallback != nil {
-		for _, e := range m.Fallback(probeErrors) {
-			ae, err := m.probeLocked(ctx, []Endpoint{e}, nil)
-			if err != nil || ae != nil {
-				return ae, err
+		if e := m.Fallback(probeErrors); e != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
+			ae := m.newActiveEndpointLocked(e)
+			ae.recordTest(false)
+			return ae, nil
 		}
 	}
 	if firstEndpoint == nil {
@@ -315,7 +316,7 @@ func (m *Manager) probeLocked(ctx context.Context, endpoints []Endpoint, probeEr
 		if isErrNetUnreachable(err) {
 			return nil, err
 		}
-		if m.Fallback != nil && probeErrors != nil {
+		if m.Fallback != nil {
 			*probeErrors = append(*probeErrors, err)
 		}
 		if m.OnError != nil {

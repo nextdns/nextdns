@@ -36,47 +36,30 @@ func Test_isLocalhostMode(t *testing.T) {
 	}
 }
 
-func TestNextDNSEndpointManagerCaptivePortals(t *testing.T) {
+func TestPlainDNSFallbackSelection(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
-		args      []string
 		systemDNS []string
-		want      []string
+		want      string
 	}{
-		{name: "disabled by default"},
-		{name: "explicitly disabled", args: []string{"-detect-captive-portals=false"}},
-		{
-			name:      "system DNS before anycast",
-			args:      []string{"-detect-captive-portals=true"},
-			systemDNS: []string{"192.0.2.1", "2001:db8::1"},
-			want:      []string{"192.0.2.1:53", "[2001:db8::1]:53", "45.90.28.0:53"},
-		},
-		{
-			name: "no system DNS",
-			args: []string{"-detect-captive-portals=true"},
-			want: []string{"45.90.28.0:53"},
-		},
+		{"IPv4 first", []string{"192.0.2.1", "2001:db8::1"}, "192.0.2.1:53"},
+		{"IPv6 first", []string{"2001:db8::1", "192.0.2.1"}, "[2001:db8::1]:53"},
+		{"no system DNS", nil, "45.90.28.0:53"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			var c config.Config
-			c.Parse("nextdns run", tt.args, false)
-			m := nextdnsEndpointManager(nil, &c, func() []string {
-				if len(tt.want) == 0 {
-					t.Fatal("system DNS discovery called with fallback disabled")
-				}
-				return tt.systemDNS
-			}, "")
-			var endpoints []endpoint.Endpoint
-			if m.Fallback != nil {
-				endpoints = m.Fallback(nil)
+			m := fallbackManager(t, []string{"-detect-captive-portals"}, "",
+				func() error { return context.DeadlineExceeded },
+				func() []string { return tt.systemDNS })
+			if err := m.Test(t.Context()); err != nil {
+				t.Fatal(err)
 			}
-			if len(endpoints) != len(tt.want) {
-				t.Fatalf("Fallback() = %v, want %v", endpoints, tt.want)
-			}
-			for i, addr := range tt.want {
-				if !endpoints[i].Equal(&endpoint.DNSEndpoint{Addr: addr}) {
-					t.Errorf("endpoint %d = %v, want DNS at %s", i, endpoints[i], addr)
+			if err := m.Do(t.Context(), func(e endpoint.Endpoint) error {
+				if !e.Equal(&endpoint.DNSEndpoint{Addr: tt.want}) {
+					t.Errorf("selected %v, want DNS at %s", e, tt.want)
 				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
@@ -96,12 +79,11 @@ func fallbackManager(t *testing.T, args []string, build string, probe func() err
 	m := nextdnsEndpointManager(host.NewConsoleLogger("test"), &c, systemDNS, build)
 	m.Providers = m.Providers[1:] // Skip HTTPS record discovery.
 	m.OnChange, m.OnError = nil, nil
-	tester := m.EndpointTester
 	m.EndpointTester = func(e endpoint.Endpoint) endpoint.Tester {
-		if e.Protocol() == endpoint.ProtocolDOH {
-			return func(context.Context, string) error { return probe() }
+		if e.Protocol() != endpoint.ProtocolDOH {
+			t.Errorf("unexpected plaintext probe to %v", e)
 		}
-		return tester(e)
+		return func(context.Context, string) error { return probe() }
 	}
 	return m
 }
@@ -148,6 +130,7 @@ func TestNextDNSFallbackPolicy(t *testing.T) {
 		{"plausible clock", now.Add(-time.Hour).Format(time.RFC3339), future, nil, false},
 		{"missing build date", "", future, nil, false},
 		{"invalid build date", "unknown", future, nil, false},
+		{"explicit opt-out", "", timeout, []string{"-detect-captive-portals=false"}, false},
 		{"explicit opt-in", "", timeout, []string{"-detect-captive-portals"}, true},
 		{"disable clock recovery", built, future, []string{"-disable-unsecure-dns-fallback"}, false},
 		{"disable captive portal first", built, timeout, []string{"-disable-unsecure-dns-fallback", "-detect-captive-portals"}, false},

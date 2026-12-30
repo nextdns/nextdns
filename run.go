@@ -672,8 +672,8 @@ func nextdnsEndpointManager(log host.Logger, c *config.Config, systemDNS func() 
 	}
 
 	if c.DetectCaptivePortals {
-		m.Fallback = func([]error) []endpoint.Endpoint {
-			return plainDNSEndpoints(systemDNS())
+		m.Fallback = func([]error) endpoint.Endpoint {
+			return plainDNSEndpoint(systemDNS())
 		}
 	} else {
 		built, err := time.Parse(time.RFC3339, buildDate)
@@ -682,15 +682,6 @@ func nextdnsEndpointManager(log host.Logger, c *config.Config, systemDNS func() 
 			return m
 		}
 		enableClockRecovery(m, systemDNS, start, built)
-	}
-	m.EndpointTester = func(e endpoint.Endpoint) endpoint.Tester {
-		if e.Protocol() == endpoint.ProtocolDNS {
-			// Avoid sending a plaintext probe. Retry DoH frequently instead.
-			return func(ctx context.Context, testDomain string) error {
-				return nil
-			}
-		}
-		return nil // default tester
 	}
 	m.GetMinTestInterval = func(e endpoint.Endpoint) time.Duration {
 		if e.Protocol() == endpoint.ProtocolDNS {
@@ -724,7 +715,7 @@ func enableClockRecovery(m *endpoint.Manager, systemDNS func() []string, start, 
 	m.CanUse = func(e endpoint.Endpoint) bool {
 		return e.Protocol() != endpoint.ProtocolDNS || recovering(time.Now())
 	}
-	m.Fallback = func(errs []error) []endpoint.Endpoint {
+	m.Fallback = func(errs []error) endpoint.Endpoint {
 		if !recovering(time.Now()) {
 			return nil
 		}
@@ -746,16 +737,16 @@ func enableClockRecovery(m *endpoint.Manager, systemDNS func() []string, start, 
 		if !recovering(time.Now()) {
 			return nil
 		}
-		return plainDNSEndpoints(systemDNS())
+		return plainDNSEndpoint(systemDNS())
 	}
 }
 
-func plainDNSEndpoints(ips []string) []endpoint.Endpoint {
-	endpoints := make([]endpoint.Endpoint, 0, len(ips)+1)
-	for _, ip := range ips {
-		endpoints = append(endpoints, &endpoint.DNSEndpoint{Addr: net.JoinHostPort(ip, "53")})
+func plainDNSEndpoint(ips []string) *endpoint.DNSEndpoint {
+	ip := "45.90.28.0"
+	if len(ips) > 0 {
+		ip = ips[0]
 	}
-	return append(endpoints, &endpoint.DNSEndpoint{Addr: "45.90.28.0:53"})
+	return &endpoint.DNSEndpoint{Addr: net.JoinHostPort(ip, "53")}
 }
 
 func setupClientReporting(p *proxySvc, r discovery.Resolver) {
