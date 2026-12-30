@@ -80,8 +80,11 @@ type Manager struct {
 	// OnChange is called whenever the active endpoint changes.
 	OnChange func(e Endpoint)
 
-	// OnConnect is called whenever an endpoint connects (for connected
-	// endpoints).
+	// OnTLSVerified runs as soon as a DoH handshake succeeds, before HTTP
+	// response headers arrive. It may run concurrently and must not block.
+	OnTLSVerified func()
+
+	// OnConnect reports connection details when the round trip returns.
 	OnConnect func(*ConnectInfo)
 
 	// OnError is called each time a test on e failed, forcing Manager to
@@ -186,7 +189,7 @@ func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, e
 		// the manager has an active endpoint.
 		if source, ok := p.(*SourceHTTPSSVCProvider); ok {
 			if doh, ok := source.Source.(*DOHEndpoint); ok {
-				doh.setOnConnect(m.OnConnect)
+				doh.setConnectHooks(m.OnConnect, m.OnTLSVerified)
 			}
 		}
 		// Leave time to try later providers if discovery stalls.
@@ -362,7 +365,7 @@ func (m *Manager) newActiveEndpointLocked(e Endpoint) (ae *activeEnpoint) {
 			// Used in unit test to provide fake transport.
 			doh.transport = m.testNewTransport(doh)
 		}
-		doh.setOnConnect(m.OnConnect)
+		doh.setConnectHooks(m.OnConnect, m.OnTLSVerified)
 	}
 	return ae
 }

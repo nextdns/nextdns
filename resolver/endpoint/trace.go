@@ -28,7 +28,7 @@ func (t *timer) done() {
 	t.dur = time.Since(t.start)
 }
 
-func withConnectInfo(ctx context.Context) (context.Context, *ConnectInfo) {
+func withConnectInfo(ctx context.Context, e *DOHEndpoint) (context.Context, *ConnectInfo) {
 	ci := &ConnectInfo{Protocol: "TCP"}
 	mu := &sync.Mutex{}
 	connectTimes := map[string]*timer{}
@@ -52,6 +52,13 @@ func withConnectInfo(ctx context.Context) (context.Context, *ConnectInfo) {
 		TLSHandshakeDone: func(cs tls.ConnectionState, err error) {
 			ci.TLSTime = time.Since(tlsStart)
 			ci.TLSVersion = tlsVersion(cs.Version)
+			// A verified connection ends clock recovery even if the server
+			// never sends an HTTP response.
+			if err == nil && len(cs.VerifiedChains) > 0 {
+				if _, verified := e.connectHooks(); verified != nil {
+					verified()
+				}
+			}
 		},
 		GotConn: func(hci httptrace.GotConnInfo) {
 			mu.Lock()
@@ -87,15 +94,17 @@ func tlsVersion(v uint16) string {
 
 type roundTripperConnectTracer struct {
 	http.RoundTripper
-	OnConnect func(*ConnectInfo)
+	endpoint *DOHEndpoint
 }
 
 func (rt roundTripperConnectTracer) RoundTrip(req *http.Request) (resp *http.Response, err error) {
-	ctx, ci := withConnectInfo(req.Context())
+	ctx, ci := withConnectInfo(req.Context(), rt.endpoint)
 	req = req.WithContext(ctx)
 	resp, err = rt.RoundTripper.RoundTrip(req)
 	if ci.Connect {
-		rt.OnConnect(ci)
+		if connected, _ := rt.endpoint.connectHooks(); connected != nil {
+			connected(ci)
+		}
 	}
 	return resp, err
 }

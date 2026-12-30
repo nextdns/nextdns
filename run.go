@@ -698,11 +698,7 @@ func nextdnsEndpointManager(log host.Logger, c *config.Config, systemDNS func() 
 func enableClockRecovery(m *endpoint.Manager, systemDNS func() []string, start, built time.Time) {
 	var recovered atomic.Bool
 	var validFrom atomic.Pointer[time.Time]
-	onConnect := m.OnConnect
-	m.OnConnect = func(ci *endpoint.ConnectInfo) {
-		recovered.Store(true)
-		onConnect(ci)
-	}
+	m.OnTLSVerified = func() { recovered.Store(true) }
 	recovering := func(now time.Time) bool {
 		// Sub uses the monotonic clock across wall-clock corrections.
 		certStart := validFrom.Load()

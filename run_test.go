@@ -231,7 +231,7 @@ func TestClockFallbackStopsBeforeNextQuery(t *testing.T) {
 				checkQueryProtocol(t, m, endpoint.ProtocolDNS)
 				time.Sleep(time.Second)
 				if tt.connect {
-					m.OnConnect(&endpoint.ConnectInfo{})
+					m.OnTLSVerified()
 				}
 				// Do not wait for the next opportunistic test to stop using UDP.
 				checkQueryProtocol(t, m, endpoint.ProtocolDOH)

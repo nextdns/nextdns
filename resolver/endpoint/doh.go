@@ -39,10 +39,11 @@ type DOHEndpoint struct {
 	// through HTTPSSVC or Alt-Svc. If missing, h2 is assumed.
 	ALPN []string
 
-	once        sync.Once
-	transport   http.RoundTripper
-	onConnectMu sync.RWMutex
-	onConnect   func(*ConnectInfo)
+	once          sync.Once
+	transport     http.RoundTripper
+	onConnectMu   sync.RWMutex
+	onConnect     func(*ConnectInfo)
+	onTLSVerified func()
 }
 
 func (e *DOHEndpoint) Protocol() Protocol {
@@ -143,15 +144,15 @@ func (e *DOHEndpoint) closeTransport() {
 	}
 }
 
-func (e *DOHEndpoint) setOnConnect(fn func(*ConnectInfo)) {
+func (e *DOHEndpoint) setConnectHooks(onConnect func(*ConnectInfo), onTLSVerified func()) {
 	e.onConnectMu.Lock()
-	e.onConnect = fn
+	e.onConnect = onConnect
+	e.onTLSVerified = onTLSVerified
 	e.onConnectMu.Unlock()
 }
 
-func (e *DOHEndpoint) getOnConnect() func(*ConnectInfo) {
+func (e *DOHEndpoint) connectHooks() (func(*ConnectInfo), func()) {
 	e.onConnectMu.RLock()
-	fn := e.onConnect
-	e.onConnectMu.RUnlock()
-	return fn
+	defer e.onConnectMu.RUnlock()
+	return e.onConnect, e.onTLSVerified
 }
