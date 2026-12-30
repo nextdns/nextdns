@@ -33,31 +33,46 @@ func Test_isLocalhostMode(t *testing.T) {
 
 func TestNextDNSEndpointManagerPlainDNSFallbackRequiresOptIn(t *testing.T) {
 	for _, tt := range []struct {
-		name            string
-		allowPlainDNS   bool
-		wantEndpointLen int
+		name      string
+		args      []string
+		systemDNS []string
+		want      []string
 	}{
 		{name: "disabled by default"},
-		{name: "explicitly enabled", allowPlainDNS: true, wantEndpointLen: 1},
+		{name: "explicitly disabled", args: []string{"-detect-captive-portals=false"}},
+		{
+			name:      "system DNS before anycast",
+			args:      []string{"-detect-captive-portals=true"},
+			systemDNS: []string{"192.0.2.1", "2001:db8::1"},
+			want:      []string{"192.0.2.1:53", "[2001:db8::1]:53", "45.90.28.0:53"},
+		},
+		{
+			name: "no system DNS",
+			args: []string{"-detect-captive-portals=true"},
+			want: []string{"45.90.28.0:53"},
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			m := nextdnsEndpointManager(nil, false, tt.allowPlainDNS)
+			var c config.Config
+			c.Parse("nextdns run", tt.args, false)
+			m := nextdnsEndpointManager(nil, false, c.DetectCaptivePortals, func() []string {
+				if len(tt.want) == 0 {
+					t.Fatal("system DNS discovery called with fallback disabled")
+				}
+				return tt.systemDNS
+			})
 			fallback := m.Providers[len(m.Providers)-1]
 			endpoints, err := fallback.GetEndpoints(t.Context())
 			if err != nil {
 				t.Fatalf("GetEndpoints() error = %v", err)
 			}
-			if tt.wantEndpointLen == 0 {
-				if len(endpoints) != 0 {
-					t.Fatalf("GetEndpoints() returned %d plaintext endpoints, want none", len(endpoints))
+			if len(endpoints) != len(tt.want) {
+				t.Fatalf("GetEndpoints() = %v, want %v", endpoints, tt.want)
+			}
+			for i, addr := range tt.want {
+				if !endpoints[i].Equal(&endpoint.DNSEndpoint{Addr: addr}) {
+					t.Errorf("endpoint %d = %v, want DNS at %s", i, endpoints[i], addr)
 				}
-				return
-			}
-			if len(endpoints) < tt.wantEndpointLen {
-				t.Fatalf("GetEndpoints() returned %d plaintext endpoints, want at least %d", len(endpoints), tt.wantEndpointLen)
-			}
-			if got := endpoints[len(endpoints)-1].String(); got != "45.90.28.0:53" {
-				t.Fatalf("last fallback endpoint = %q, want NextDNS anycast DNS", got)
 			}
 		})
 	}

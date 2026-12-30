@@ -6,6 +6,24 @@ This CLI is mostly aimed at routers and UNIX based systems, but it is also a gre
 
 See the [wiki](https://github.com/nextdns/nextdns/wiki) for installation and usage instructions.
 
+### DNS fallback after upgrading
+
+NextDNS no longer allows plaintext DNS by default during the first ten minutes
+after startup or a network change. If DoH is unavailable, lookups that need
+NextDNS can fail until the encrypted connection recovers.
+
+Before upgrading a router, check how it sets its clock after a power loss.
+An incorrect clock can prevent DoH certificate validation. If the router
+needs NextDNS to resolve its NTP server's hostname, it may then be unable
+to set the time. Use a battery-backed clock or configure a trusted NTP
+server by IP address so the router can set its clock without DNS.
+
+If you need plaintext DNS to sign in to a captive portal or set the clock,
+`-detect-captive-portals=true` allows fallback whenever DoH is unavailable.
+This applies to ordinary client queries too. A network that blocks DoH can
+then read those queries and alter the answers. To restore the default, set
+`-detect-captive-portals=false`.
+
 ### Shell completion
 
 ```sh

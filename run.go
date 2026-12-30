@@ -284,7 +284,7 @@ func run(args []string) error {
 				"User-Agent": []string{fmt.Sprintf("nextdns-cli/%s (%s; %s; %s)", version, platform, runtime.GOARCH, host.InitType())},
 			},
 		},
-		Manager: nextdnsEndpointManager(log, c.Debug, c.DetectCaptivePortals),
+		Manager: nextdnsEndpointManager(log, c.Debug, c.DetectCaptivePortals, host.DNS),
 	}
 
 	cacheSize, err := config.ParseBytes(c.CacheSize)
@@ -617,9 +617,9 @@ func resolvedStubConflictsWithLocalhost(stubAddrs []net.IP) bool {
 	return false
 }
 
-// nextdnsEndpointManager returns a endpoint.Manager configured to connect to
+// nextdnsEndpointManager returns an endpoint.Manager configured to connect to
 // NextDNS using different steering techniques.
-func nextdnsEndpointManager(log host.Logger, debug, allowPlainDNS bool) *endpoint.Manager {
+func nextdnsEndpointManager(log host.Logger, debug, allowPlainDNS bool, systemDNS func() []string) *endpoint.Manager {
 	m := &endpoint.Manager{
 		Providers: []endpoint.Provider{
 			// Prefer unicast routing.
@@ -668,7 +668,7 @@ func nextdnsEndpointManager(log host.Logger, debug, allowPlainDNS bool) *endpoin
 			// Fallback disabled.
 			return nil, nil
 		}
-		ips := host.DNS()
+		ips := systemDNS()
 		endpoints := make([]endpoint.Endpoint, 0, len(ips)+1)
 		for _, ip := range ips {
 			endpoints = append(endpoints, &endpoint.DNSEndpoint{

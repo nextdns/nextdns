@@ -176,11 +176,16 @@ func (c *Config) flagSet(cmd string) flagSet {
 			"Use \"all\" to listen on all interface or an interface name to limit mDNS on a\n"+
 			"specific network interface. Use \"disabled\" to disable mDNS altogether.")
 	fs.BoolVar(&c.DetectCaptivePortals, "detect-captive-portals", false,
-		"Automatic detection of captive portals and fallback on system DNS to\n"+
-			"allow the connection to establish.\n"+
+		"Allow plaintext DNS fallback when DoH is unavailable, for example\n"+
+			"to sign in to a captive portal. Disabled by default, including at\n"+
+			"startup and after network changes.\n"+
 			"\n"+
-			"Beware that enabling this feature can allow an attacker to force nextdns\n"+
-			"to disable DoH and leak unencrypted DNS traffic.")
+			"An incorrect router clock can prevent DoH from resolving the NTP\n"+
+			"server's hostname. Use a battery-backed clock or configure the NTP\n"+
+			"server by IP address so time sync works without DNS.\n"+
+			"\n"+
+			"Enabling fallback lets a network that blocks DoH read client queries\n"+
+			"and alter DNS answers.")
 	fs.BoolVar(new(bool), "hardened-privacy", false, "Deprecated.")
 	fs.BoolVar(&c.BogusPriv, "bogus-priv", true,
 		"Bogus private reverse lookups.\n"+
