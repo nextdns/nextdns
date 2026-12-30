@@ -277,8 +277,6 @@ func run(args []string) error {
 		})
 	}
 
-	var startupUnix atomic.Int64
-	startupUnix.Store(time.Now().UnixNano())
 	p.resolver = &resolver.DNS{
 		MaxInflightRequests: c.MaxInflightUpstreamRequests,
 		DOH: resolver.DOH{
@@ -286,18 +284,7 @@ func run(args []string) error {
 				"User-Agent": []string{fmt.Sprintf("nextdns-cli/%s (%s; %s; %s)", version, platform, runtime.GOARCH, host.InitType())},
 			},
 		},
-		Manager: nextdnsEndpointManager(log, c.Debug, func() bool {
-			// Backward compat: the captive portal is now somewhat always enabled,
-			// but for those who enabled it in the past, disable the delay after which
-			// the fallback is disabled.
-			if c.DetectCaptivePortals {
-				return true
-			}
-			// Allow fallback to plain DNS for 10 minute after startup or after
-			// a change of network configuration.
-			startup := time.Unix(0, startupUnix.Load())
-			return time.Since(startup) < 10*time.Minute
-		}),
+		Manager: nextdnsEndpointManager(log, c.Debug, c.DetectCaptivePortals),
 	}
 
 	cacheSize, err := config.ParseBytes(c.CacheSize)
@@ -527,8 +514,6 @@ func run(args []string) error {
 				return
 			}
 			log.Infof("Network change detected: %s", change)
-			// Recheck the endpoint and allow captive portal fallback on the new network.
-			startupUnix.Store(time.Now().UnixNano())
 			requestRetest()
 		}, func(err error) { log.Errorf("Check network interfaces: %v", err) })
 	}
@@ -634,7 +619,7 @@ func resolvedStubConflictsWithLocalhost(stubAddrs []net.IP) bool {
 
 // nextdnsEndpointManager returns a endpoint.Manager configured to connect to
 // NextDNS using different steering techniques.
-func nextdnsEndpointManager(log host.Logger, debug bool, canFallback func() bool) *endpoint.Manager {
+func nextdnsEndpointManager(log host.Logger, debug, allowPlainDNS bool) *endpoint.Manager {
 	m := &endpoint.Manager{
 		Providers: []endpoint.Provider{
 			// Prefer unicast routing.
@@ -673,13 +658,13 @@ func nextdnsEndpointManager(log host.Logger, debug bool, canFallback func() bool
 			log.Infof("Switching endpoint: %s", e)
 		},
 	}
-	// Fallback on system DNS and set a short min test interval for when plain
-	// DNS protocol is used so we go back on safe DoH as soon as possible. This
-	// allows automatic handling of captive portals as well as NTP / DNS
-	// inter-dependency on some routers, when NTP needs DNS to sync the time,
-	// and DoH needs time properly set to establish a TLS session.
+	// When explicitly allowed, fallback on system DNS and set a short min test
+	// interval for when plain DNS protocol is used so we go back on safe DoH as
+	// soon as possible. This allows automatic handling of captive portals as
+	// well as NTP / DNS inter-dependency on some routers, when NTP needs DNS to
+	// sync the time, and DoH needs time properly set to establish a TLS session.
 	m.Providers = append(m.Providers, endpoint.ProviderFunc(func(ctx context.Context) ([]endpoint.Endpoint, error) {
-		if !canFallback() {
+		if !allowPlainDNS {
 			// Fallback disabled.
 			return nil, nil
 		}

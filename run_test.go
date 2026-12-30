@@ -31,6 +31,38 @@ func Test_isLocalhostMode(t *testing.T) {
 	}
 }
 
+func TestNextDNSEndpointManagerPlainDNSFallbackRequiresOptIn(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		allowPlainDNS   bool
+		wantEndpointLen int
+	}{
+		{name: "disabled by default"},
+		{name: "explicitly enabled", allowPlainDNS: true, wantEndpointLen: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := nextdnsEndpointManager(nil, false, tt.allowPlainDNS)
+			fallback := m.Providers[len(m.Providers)-1]
+			endpoints, err := fallback.GetEndpoints(t.Context())
+			if err != nil {
+				t.Fatalf("GetEndpoints() error = %v", err)
+			}
+			if tt.wantEndpointLen == 0 {
+				if len(endpoints) != 0 {
+					t.Fatalf("GetEndpoints() returned %d plaintext endpoints, want none", len(endpoints))
+				}
+				return
+			}
+			if len(endpoints) < tt.wantEndpointLen {
+				t.Fatalf("GetEndpoints() returned %d plaintext endpoints, want at least %d", len(endpoints), tt.wantEndpointLen)
+			}
+			if got := endpoints[len(endpoints)-1].String(); got != "45.90.28.0:53" {
+				t.Fatalf("last fallback endpoint = %q, want NextDNS anycast DNS", got)
+			}
+		})
+	}
+}
+
 func TestEndpointRetests(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
