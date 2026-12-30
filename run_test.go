@@ -146,9 +146,9 @@ func TestNextDNSFallbackPolicy(t *testing.T) {
 		{"missing build date", "", future, nil, false},
 		{"invalid build date", "unknown", future, nil, false},
 		{"explicit opt-in", "", timeout, []string{"-detect-captive-portals"}, true},
-		{"disable clock recovery", built, future, []string{"-disable-fallback"}, false},
-		{"disable captive portal first", built, timeout, []string{"-disable-fallback", "-detect-captive-portals"}, false},
-		{"disable captive portal last", built, future, []string{"-detect-captive-portals", "-disable-fallback"}, false},
+		{"disable clock recovery", built, future, []string{"-disable-unsecure-dns-fallback"}, false},
+		{"disable captive portal first", built, timeout, []string{"-disable-unsecure-dns-fallback", "-detect-captive-portals"}, false},
+		{"disable captive portal last", built, future, []string{"-detect-captive-portals", "-disable-unsecure-dns-fallback"}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			discovered := false

@@ -668,7 +668,7 @@ func nextdnsEndpointManager(log host.Logger, c *config.Config, systemDNS func() 
 			log.Debug(msg)
 		}
 	}
-	if c.DisableFallback {
+	if c.DisableUnsecureDNSFallback {
 		return m
 	}
 

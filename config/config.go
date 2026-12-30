@@ -29,7 +29,7 @@ type Config struct {
 	DiscoveryDNS                string
 	MDNS                        string
 	DetectCaptivePortals        bool
-	DisableFallback             bool
+	DisableUnsecureDNSFallback  bool
 	BogusPriv                   bool
 	UseHosts                    bool
 	Timeout                     time.Duration
@@ -190,7 +190,7 @@ func (c *Config) flagSet(cmd string) flagSet {
 			"\n"+
 			"Either mode lets the network read ordinary client queries and alter\n"+
 			"answers while plaintext fallback is active.")
-	fs.BoolVar(&c.DisableFallback, "disable-fallback", false,
+	fs.BoolVar(&c.DisableUnsecureDNSFallback, "disable-unsecure-dns-fallback", false,
 		"Disable all plaintext DNS fallback for NextDNS. Defaults to false.\n"+
 			"This overrides -detect-captive-portals and disables clock recovery.\n"+
 			"Routers without a battery-backed clock may lose both DNS and time\n"+

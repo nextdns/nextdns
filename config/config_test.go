@@ -22,27 +22,27 @@ func TestMaxInflightUpstreamRequestsFlagDefault(t *testing.T) {
 	}
 }
 
-func TestDisableFallbackConfig(t *testing.T) {
+func TestDisableUnsecureDNSFallbackConfig(t *testing.T) {
 	var defaults Config
 	defaults.Parse("nextdns run", nil, false)
-	if defaults.DisableFallback || defaults.DetectCaptivePortals {
+	if defaults.DisableUnsecureDNSFallback || defaults.DetectCaptivePortals {
 		t.Fatal("both fallback flags should default to false")
 	}
 
 	var saved Config
-	saved.Parse("nextdns run", []string{"-detect-captive-portals", "-disable-fallback"}, false)
+	saved.Parse("nextdns run", []string{"-detect-captive-portals", "-disable-unsecure-dns-fallback"}, false)
 	saved.File = filepath.Join(t.TempDir(), "nextdns.conf")
 	if err := saved.Save(); err != nil {
 		t.Fatal(err)
 	}
 	var loaded Config
 	loaded.Parse("nextdns run", []string{"-config-file", saved.File}, false)
-	if !loaded.DisableFallback || !loaded.DetectCaptivePortals {
+	if !loaded.DisableUnsecureDNSFallback || !loaded.DetectCaptivePortals {
 		t.Fatal("expected the override and captive portal preference to persist independently")
 	}
 	var cleared Config
-	cleared.Parse("nextdns run", []string{"-config-file", saved.File, "-disable-fallback=false"}, false)
-	if cleared.DisableFallback || !cleared.DetectCaptivePortals {
+	cleared.Parse("nextdns run", []string{"-config-file", saved.File, "-disable-unsecure-dns-fallback=false"}, false)
+	if cleared.DisableUnsecureDNSFallback || !cleared.DetectCaptivePortals {
 		t.Fatal("clearing the override should preserve the configured captive portal preference")
 	}
 }
