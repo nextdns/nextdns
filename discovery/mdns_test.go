@@ -2,6 +2,8 @@ package discovery
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -97,5 +99,43 @@ func TestMDNS_removeOldestEntry_ConsistentReverseIndex(t *testing.T) {
 	}
 	if got := r.associations; got != 1 {
 		t.Fatalf("association count = %d, want 1", got)
+	}
+}
+
+func TestRemoveNameEntryReleasesOldStorage(t *testing.T) {
+	const addr = "192.0.2.1"
+	names := make([]string, 0, mdnsMaxEntries)
+	names = append(names, "Camera.local.", "Printer.LOCAL", "TV.local.")
+	entries := map[string]mdnsEntry{addr: {values: names}}
+
+	removeNameEntry(entries, addr, "printer.local.")
+
+	got := entries[addr].values
+	if !slices.Equal(got, []string{"Camera.local.", "TV.local."}) {
+		t.Fatalf("remaining names = %v", got)
+	}
+	if cap(got) >= cap(names) || &got[0] == &names[0] {
+		t.Fatalf("eviction retained old storage (capacity %d)", cap(got))
+	}
+	if names[1] != "Printer.LOCAL" {
+		t.Fatal("eviction modified a previously returned slice")
+	}
+}
+
+func TestRemoveNameEntryScanDoesNotAllocate(t *testing.T) {
+	const addr = "192.0.2.1"
+	suffix := "." + strings.Repeat("x", 48) + ".local."
+	names := make([]string, 64)
+	for i := range names {
+		names[i] = fmt.Sprintf("Device%02d%s", i, suffix)
+	}
+	entries := map[string]mdnsEntry{addr: {values: names}}
+	// A miss scans every name without the cost of copying survivors.
+	key := prepareHostLookup("Device99" + suffix)
+	allocs := testing.AllocsPerRun(100, func() {
+		removeNameEntry(entries, addr, key)
+	})
+	if allocs != 0 {
+		t.Fatalf("scanning %d names allocated %v times", len(names), allocs)
 	}
 }

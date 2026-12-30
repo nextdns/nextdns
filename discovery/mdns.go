@@ -350,17 +350,20 @@ func touchEntry(entries map[string]mdnsEntry, key string) {
 
 func removeNameEntry(entries map[string]mdnsEntry, key, name string) {
 	entry := entries[key]
-	values := entry.values[:0]
-	for _, value := range entry.values {
-		if prepareHostLookup(value) != name {
-			values = append(values, value)
+	for i, value := range entry.values {
+		if !matchesHostLookup(value, name) {
+			continue
 		}
-	}
-	if len(values) == 0 {
-		delete(entries, key)
-	} else {
-		entry.values = values
-		entries[key] = entry
+		// addAssociation stores each canonical name once per address.
+		// Copy the survivors to release the old array without modifying
+		// previously returned lookup results.
+		entry.values = slices.Concat(entry.values[:i], entry.values[i+1:])
+		if len(entry.values) == 0 {
+			delete(entries, key)
+		} else {
+			entries[key] = entry
+		}
+		return
 	}
 }
 

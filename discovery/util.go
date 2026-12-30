@@ -35,12 +35,34 @@ func prepareHostLookup(host string) string {
 	return absDomainName(lowerHost)
 }
 
+// matchesHostLookup compares host with a key from prepareHostLookup without
+// allocating a lowercase copy of host.
+func matchesHostLookup(host, key string) bool {
+	if !strings.HasSuffix(host, ".") {
+		key = strings.TrimSuffix(key, ".")
+	}
+	if len(host) != len(key) {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		if lowerASCII(host[i]) != key[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func lowerASCII(b byte) byte {
+	if 'A' <= b && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
 // lowerASCIIBytes makes x ASCII lowercase in-place.
 func lowerASCIIBytes(x []byte) {
 	for i, b := range x {
-		if 'A' <= b && b <= 'Z' {
-			x[i] += 'a' - 'A'
-		}
+		x[i] = lowerASCII(b)
 	}
 }
 
