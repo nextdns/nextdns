@@ -200,6 +200,59 @@ func TestClockFallbackRequiresFreshProbe(t *testing.T) {
 	}
 }
 
+func TestClockFallbackShortensCutoffDuringRetest(t *testing.T) {
+	for _, parallel := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parallel=%t", parallel), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				build := start.Add(time.Hour).Format(time.RFC3339)
+				m := fallbackManager(t, nil, build, func() error {
+					return certTimeError(start.Add(30 * time.Minute))
+				}, func() []string { return nil })
+				if err := m.Test(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				checkQueryProtocol(t, m, endpoint.ProtocolDNS)
+
+				// In the parallel case, stall the preferred endpoint to make
+				// the earlier cutoff arrive out of preference order.
+				ctx := t.Context()
+				slow := endpoint.MustNew("https://slow.test")
+				fast := endpoint.MustNew("https://fast.test")
+				endpoints := endpoint.StaticProvider{fast, slow}
+				if parallel {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+					defer cancel()
+					endpoints = endpoint.StaticProvider{slow, fast}
+				}
+				m.Providers = []endpoint.Provider{endpoints}
+				release := make(chan struct{})
+				m.EndpointTester = func(e endpoint.Endpoint) endpoint.Tester {
+					return func(context.Context, string) error {
+						if e == slow {
+							<-release
+							return context.DeadlineExceeded
+						}
+						return certTimeError(start.Add(time.Second))
+					}
+				}
+				done := make(chan error, 1)
+				go func() { done <- m.Test(ctx) }()
+				synctest.Wait()
+				checkQueryProtocol(t, m, endpoint.ProtocolDNS)
+				time.Sleep(time.Second)
+				checkQueryProtocol(t, m, endpoint.ProtocolDOH)
+				close(release)
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				checkQueryProtocol(t, m, endpoint.ProtocolDOH)
+			})
+		})
+	}
+}
+
 func TestClockFallbackStopsBeforeNextQuery(t *testing.T) {
 	for _, tt := range []struct {
 		name       string

@@ -672,7 +672,7 @@ func nextdnsEndpointManager(log host.Logger, c *config.Config, systemDNS func() 
 	}
 
 	if c.DetectCaptivePortals {
-		m.Fallback = func([]error) endpoint.Endpoint {
+		m.Fallback = func() endpoint.Endpoint {
 			return plainDNSEndpoint(systemDNS())
 		}
 	} else {
@@ -696,41 +696,41 @@ func nextdnsEndpointManager(log host.Logger, c *config.Config, systemDNS func() 
 // server before it can verify a DoH certificate. Never restart this window
 // on a network change, even if the system clock subsequently moves back.
 func enableClockRecovery(m *endpoint.Manager, systemDNS func() []string, start, built time.Time) {
-	var recovered atomic.Bool
-	var validFrom atomic.Pointer[time.Time]
-	m.OnTLSVerified = func() { recovered.Store(true) }
-	recovering := func(now time.Time) bool {
+	// The wall-clock cutoff can only move earlier. Nil ends recovery permanently.
+	var cutoff atomic.Pointer[time.Time]
+	cutoff.Store(&built)
+	m.OnTLSVerified = func() { cutoff.Store(nil) }
+	activeCutoff := func() *time.Time {
 		// Sub uses the monotonic clock across wall-clock corrections.
-		certStart := validFrom.Load()
-		if now.Sub(start) >= 10*time.Minute || !now.Before(built) ||
-			(certStart != nil && !now.Before(*certStart)) {
-			recovered.Store(true)
+		now := time.Now()
+		until := cutoff.Load()
+		if until != nil && (now.Sub(start) >= 10*time.Minute || !now.Before(*until)) {
+			cutoff.Store(nil)
+			return nil
 		}
-		return !recovered.Load()
+		return until
 	}
 	m.CanUse = func(e endpoint.Endpoint) bool {
-		return e.Protocol() != endpoint.ProtocolDNS || recovering(time.Now())
+		return e.Protocol() != endpoint.ProtocolDNS || activeCutoff() != nil
 	}
-	m.Fallback = func(errs []error) endpoint.Endpoint {
-		if !recovering(time.Now()) {
-			return nil
+	m.FallbackOnError = func(err error) bool {
+		prev := activeCutoff()
+		var future *endpoint.NotYetValidError
+		if prev == nil || !errors.As(err, &future) {
+			return false
 		}
-		var earliest time.Time
-		for _, err := range errs {
-			var future *endpoint.NotYetValidError
-			if errors.As(err, &future) && (earliest.IsZero() || future.NotBefore.Before(earliest)) {
-				earliest = future.NotBefore
+		// Parallel probes can finish out of order or race a verified handshake.
+		notBefore := future.NotBefore
+		for prev != nil {
+			if !notBefore.Before(*prev) || cutoff.CompareAndSwap(prev, &notBefore) {
+				return true
 			}
+			prev = cutoff.Load()
 		}
-		if earliest.IsZero() {
-			return nil
-		}
-		// Manager serializes tests. Only shorten the cutoff across retries.
-		if prev := validFrom.Load(); prev == nil || earliest.Before(*prev) {
-			validFrom.Store(&earliest)
-		}
-		// The first certificate may have become valid during later probes.
-		if !recovering(time.Now()) {
+		return false
+	}
+	m.Fallback = func() endpoint.Endpoint {
+		if activeCutoff() == nil {
 			return nil
 		}
 		return plainDNSEndpoint(systemDNS())

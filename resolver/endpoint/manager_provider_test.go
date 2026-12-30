@@ -56,7 +56,7 @@ func TestManagerStopsFallbackBeforeResponseHeaders(t *testing.T) {
 		m := Manager{
 			InitEndpoint:  doh,
 			Providers:     []Provider{StaticProvider{doh}},
-			Fallback:      func([]error) Endpoint { return dns },
+			Fallback:      func() Endpoint { return dns },
 			OnTLSVerified: func() { verified.Store(true) },
 			CanUse:        func(e Endpoint) bool { return e != dns || !verified.Load() },
 		}

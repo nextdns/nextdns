@@ -47,9 +47,12 @@ type Manager struct {
 	// working endpoint.
 	InitEndpoint Endpoint
 
-	// Fallback may select one endpoint without probing it after all providers
-	// fail. It receives only probe errors from this test, in preference order.
-	Fallback func(probeErrors []error) Endpoint
+	// Fallback may select one endpoint without probing it after all providers fail.
+	Fallback func() Endpoint
+
+	// If set, FallbackOnError must match at least one probe error in this test
+	// before Fallback can run. It runs as each probe fails, possibly concurrently.
+	FallbackOnError func(error) bool
 
 	// CanUse is checked before each query. If it rejects the active endpoint,
 	// use InitEndpoint while a background test refreshes the selection.
@@ -179,7 +182,7 @@ func (m *Manager) testLocked(ctx context.Context) error {
 func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, error) {
 	m.debug("Finding best endpoint")
 	var firstEndpoint Endpoint
-	var probeErrors []error
+	var fallbackMatched atomic.Bool
 	for i, p := range m.Providers {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -219,15 +222,15 @@ func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, e
 		}
 		for len(endpoints) > 0 {
 			n := probeBatchSize(ctx, endpoints, laterProviders)
-			ae, err := m.probeLocked(ctx, endpoints[:n], &probeErrors)
+			ae, err := m.probeLocked(ctx, endpoints[:n], &fallbackMatched)
 			if err != nil || ae != nil {
 				return ae, err
 			}
 			endpoints = endpoints[n:]
 		}
 	}
-	if m.Fallback != nil {
-		if e := m.Fallback(probeErrors); e != nil {
+	if m.Fallback != nil && (m.FallbackOnError == nil || fallbackMatched.Load()) {
+		if e := m.Fallback(); e != nil {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -260,7 +263,7 @@ func probeBatchSize(ctx context.Context, endpoints []Endpoint, laterProviders in
 	return max(1, n)
 }
 
-func (m *Manager) probeLocked(ctx context.Context, endpoints []Endpoint, probeErrors *[]error) (selected *activeEnpoint, err error) {
+func (m *Manager) probeLocked(ctx context.Context, endpoints []Endpoint, fallbackMatched *atomic.Bool) (selected *activeEnpoint, err error) {
 	type probe struct {
 		active *activeEnpoint
 		result chan error
@@ -291,10 +294,19 @@ func (m *Manager) probeLocked(ctx context.Context, endpoints []Endpoint, probeEr
 		}
 		result := make(chan error, 1)
 		probes = append(probes, probe{ae, result})
+		run := func() {
+			err := tester(probeCtx, TestDomain)
+			// A later probe can shorten the active fallback window while
+			// we are still waiting for a preferred endpoint.
+			if err != nil && m.FallbackOnError != nil && m.FallbackOnError(err) {
+				fallbackMatched.Store(true)
+			}
+			result <- err
+		}
 		if len(endpoints) == 1 {
-			result <- tester(probeCtx, TestDomain)
+			run()
 		} else {
-			go func() { result <- tester(probeCtx, TestDomain) }()
+			go run()
 		}
 	}
 
@@ -318,9 +330,6 @@ func (m *Manager) probeLocked(ctx context.Context, endpoints []Endpoint, probeEr
 		m.debugf("Endpoint err %s", err)
 		if isErrNetUnreachable(err) {
 			return nil, err
-		}
-		if m.Fallback != nil {
-			*probeErrors = append(*probeErrors, err)
 		}
 		if m.OnError != nil {
 			m.OnError(e, err)
