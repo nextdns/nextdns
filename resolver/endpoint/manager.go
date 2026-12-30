@@ -183,6 +183,13 @@ func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, e
 			return nil, err
 		}
 		m.debugf("Provider %s", p)
+		// Discovery can establish the first verified DoH connection before
+		// the manager has an active endpoint.
+		if source, ok := p.(*SourceHTTPSSVCProvider); ok {
+			if doh, ok := source.Source.(*DOHEndpoint); ok {
+				doh.setOnConnect(m.OnConnect)
+			}
+		}
 		// Leave time to try later providers if discovery stalls.
 		discoveryCtx, cancel := context.WithTimeout(ctx, endpointProbeTimeout)
 		endpoints, err := p.GetEndpoints(discoveryCtx)

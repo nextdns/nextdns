@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -726,21 +725,28 @@ func enableClockRecovery(m *endpoint.Manager, systemDNS func() []string, start, 
 		return e.Protocol() != endpoint.ProtocolDNS || recovering(time.Now())
 	}
 	m.Fallback = func(errs []error) []endpoint.Endpoint {
-		now := time.Now()
-		if !recovering(now) {
+		if !recovering(time.Now()) {
 			return nil
 		}
+		var earliest time.Time
 		for _, err := range errs {
-			// Go uses Expired for both ends of a certificate's validity period.
-			var invalid x509.CertificateInvalidError
-			if errors.As(err, &invalid) && invalid.Reason == x509.Expired &&
-				invalid.Cert != nil && now.Before(invalid.Cert.NotBefore) {
-				notBefore := invalid.Cert.NotBefore
-				validFrom.Store(&notBefore)
-				return plainDNSEndpoints(systemDNS())
+			var future *endpoint.NotYetValidError
+			if errors.As(err, &future) && (earliest.IsZero() || future.NotBefore.Before(earliest)) {
+				earliest = future.NotBefore
 			}
 		}
-		return nil
+		if earliest.IsZero() {
+			return nil
+		}
+		// Manager serializes tests. Only shorten the cutoff across retries.
+		if prev := validFrom.Load(); prev == nil || earliest.Before(*prev) {
+			validFrom.Store(&earliest)
+		}
+		// The first certificate may have become valid during later probes.
+		if !recovering(time.Now()) {
+			return nil
+		}
+		return plainDNSEndpoints(systemDNS())
 	}
 }
 

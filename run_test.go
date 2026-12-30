@@ -83,11 +83,8 @@ func TestNextDNSEndpointManagerCaptivePortals(t *testing.T) {
 }
 
 func certTimeError(notBefore time.Time) error {
-	return fmt.Errorf("roundtrip: %w", &tls.CertificateVerificationError{
-		Err: x509.CertificateInvalidError{
-			Cert:   &x509.Certificate{NotBefore: notBefore, NotAfter: notBefore.Add(time.Hour)},
-			Reason: x509.Expired,
-		},
+	return fmt.Errorf("roundtrip: %w", &endpoint.NotYetValidError{
+		Err: errors.New("certificate is not yet valid"), NotBefore: notBefore,
 	})
 }
 
@@ -126,6 +123,8 @@ func TestNextDNSFallbackPolicy(t *testing.T) {
 	built := now.Add(time.Hour).Format(time.RFC3339)
 	future := certTimeError(now.Add(time.Hour))
 	timeout := context.DeadlineExceeded
+	unverified := &x509.Certificate{NotBefore: now.Add(time.Hour), DNSNames: []string{"unrelated.test"}}
+	invalid := x509.CertificateInvalidError{Reason: x509.Expired, Cert: unverified}
 	for _, tt := range []struct {
 		name    string
 		build   string
@@ -138,6 +137,10 @@ func TestNextDNSFallbackPolicy(t *testing.T) {
 		{"ordinary outage", built, timeout, nil, false},
 		{"invalid DNS response", built, errors.New("invalid response"), nil, false},
 		{"expired", built, certTimeError(now.Add(-2 * time.Hour)), nil, false},
+		{"unverified future certificate", built, &tls.CertificateVerificationError{
+			UnverifiedCertificates: []*x509.Certificate{unverified}, Err: invalid,
+		}, nil, false},
+		{"missing peer chain", built, &tls.CertificateVerificationError{Err: invalid}, nil, false},
 		{"wrong hostname", built, x509.HostnameError{}, nil, false},
 		{"unknown CA", built, x509.UnknownAuthorityError{}, nil, false},
 		{"other certificate error", built, x509.CertificateInvalidError{Reason: x509.CANotAuthorizedForThisName, Cert: &x509.Certificate{NotBefore: now.Add(time.Hour)}}, nil, false},
@@ -237,6 +240,8 @@ func TestClockFallbackStopsBeforeNextQuery(t *testing.T) {
 				}
 				// A network change just before the deadline must not extend it.
 				time.Sleep(tt.stopAfter - time.Second)
+				// A replacement certificate cannot postpone the first cutoff.
+				future = certTimeError(time.Now().Add(time.Hour))
 				if err := m.Test(t.Context()); err != nil {
 					t.Fatal(err)
 				}
