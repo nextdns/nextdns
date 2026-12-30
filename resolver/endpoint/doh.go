@@ -81,6 +81,12 @@ func (e *DOHEndpoint) Exchange(ctx context.Context, payload, buf []byte) (n int,
 			return 0, fmt.Errorf("roundtrip: %v (subject=%v, issuer=%v)",
 				err, uaeErr.Cert.Subject, uaeErr.Cert.Issuer)
 		}
+		// Retain the certificate validity error for clock recovery without
+		// changing how the endpoint manager treats unrelated dial failures.
+		var invalid x509.CertificateInvalidError
+		if errors.As(err, &invalid) {
+			return 0, fmt.Errorf("roundtrip: %w", err)
+		}
 		return 0, fmt.Errorf("roundtrip: %v", err)
 	}
 	defer res.Body.Close()

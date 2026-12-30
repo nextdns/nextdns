@@ -8,6 +8,7 @@ import (
 
 var (
 	version  = "dev"
+	date     = "" // RFC3339 build time set by GoReleaser.
 	platform = runtime.GOOS
 )
 

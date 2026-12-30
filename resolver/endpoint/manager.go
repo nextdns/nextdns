@@ -47,6 +47,14 @@ type Manager struct {
 	// working endpoint.
 	InitEndpoint Endpoint
 
+	// Fallback may provide last-resort endpoints after all providers fail.
+	// It receives only probe errors from this test, in preference order.
+	Fallback func(probeErrors []error) []Endpoint
+
+	// CanUse is checked before each query. If it rejects the active endpoint,
+	// use InitEndpoint while a background test refreshes the selection.
+	CanUse func(Endpoint) bool
+
 	// ErrorThreshold is the number of consecutive errors with a endpoint
 	// requires to trigger a test to fallback on another endpoint. If zero,
 	// DefaultErrorThreshold is used.
@@ -169,6 +177,7 @@ func (m *Manager) testLocked(ctx context.Context) error {
 func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, error) {
 	m.debug("Finding best endpoint")
 	var firstEndpoint Endpoint
+	var probeErrors []error
 	for i, p := range m.Providers {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -195,13 +204,25 @@ func (m *Manager) findBestEndpointLocked(ctx context.Context) (*activeEnpoint, e
 		if firstEndpoint == nil && len(endpoints) > 0 {
 			firstEndpoint = endpoints[0]
 		}
+		laterProviders := len(m.Providers) - i - 1
+		if m.Fallback != nil {
+			laterProviders++
+		}
 		for len(endpoints) > 0 {
-			n := probeBatchSize(ctx, endpoints, len(m.Providers)-i-1)
-			ae, err := m.probeLocked(ctx, endpoints[:n])
+			n := probeBatchSize(ctx, endpoints, laterProviders)
+			ae, err := m.probeLocked(ctx, endpoints[:n], &probeErrors)
 			if err != nil || ae != nil {
 				return ae, err
 			}
 			endpoints = endpoints[n:]
+		}
+	}
+	if m.Fallback != nil {
+		for _, e := range m.Fallback(probeErrors) {
+			ae, err := m.probeLocked(ctx, []Endpoint{e}, nil)
+			if err != nil || ae != nil {
+				return ae, err
+			}
 		}
 	}
 	if firstEndpoint == nil {
@@ -228,7 +249,7 @@ func probeBatchSize(ctx context.Context, endpoints []Endpoint, laterProviders in
 	return max(1, n)
 }
 
-func (m *Manager) probeLocked(ctx context.Context, endpoints []Endpoint) (selected *activeEnpoint, err error) {
+func (m *Manager) probeLocked(ctx context.Context, endpoints []Endpoint, probeErrors *[]error) (selected *activeEnpoint, err error) {
 	type probe struct {
 		active *activeEnpoint
 		result chan error
@@ -286,6 +307,9 @@ func (m *Manager) probeLocked(ctx context.Context, endpoints []Endpoint) (select
 		m.debugf("Endpoint err %s", err)
 		if isErrNetUnreachable(err) {
 			return nil, err
+		}
+		if m.Fallback != nil && probeErrors != nil {
+			*probeErrors = append(*probeErrors, err)
 		}
 		if m.OnError != nil {
 			m.OnError(e, err)
@@ -483,6 +507,14 @@ func (e *activeEnpoint) do(action func(e Endpoint) error) error {
 	if e.shouldTest() {
 		// Perform an opportunistic test.
 		e.test()
+	}
+	// A background retest may still be in flight when temporary permission
+	// expires. Never send another query to that endpoint while waiting.
+	if m := e.manager; m.CanUse != nil && !m.CanUse(e.Endpoint) {
+		if m.InitEndpoint == nil {
+			return errors.New("active endpoint no longer permitted")
+		}
+		return action(m.InitEndpoint)
 	}
 	if err := action(e.Endpoint); err != nil {
 		// Local admission and client disconnects say nothing about endpoint health.

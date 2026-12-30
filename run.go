@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -284,7 +285,7 @@ func run(args []string) error {
 				"User-Agent": []string{fmt.Sprintf("nextdns-cli/%s (%s; %s; %s)", version, platform, runtime.GOARCH, host.InitType())},
 			},
 		},
-		Manager: nextdnsEndpointManager(log, c.Debug, c.DetectCaptivePortals, host.DNS),
+		Manager: nextdnsEndpointManager(log, &c, host.DNS, date),
 	}
 
 	cacheSize, err := config.ParseBytes(c.CacheSize)
@@ -619,7 +620,7 @@ func resolvedStubConflictsWithLocalhost(stubAddrs []net.IP) bool {
 
 // nextdnsEndpointManager returns an endpoint.Manager configured to connect to
 // NextDNS using different steering techniques.
-func nextdnsEndpointManager(log host.Logger, debug, allowPlainDNS bool, systemDNS func() []string) *endpoint.Manager {
+func nextdnsEndpointManager(log host.Logger, c *config.Config, systemDNS func() []string, buildDate string) *endpoint.Manager {
 	m := &endpoint.Manager{
 		Providers: []endpoint.Provider{
 			// Prefer unicast routing.
@@ -655,37 +656,37 @@ func nextdnsEndpointManager(log host.Logger, debug, allowPlainDNS bool, systemDN
 				ci.TLSVersion)
 		},
 		OnChange: func(e endpoint.Endpoint) {
+			if e.Protocol() == endpoint.ProtocolDNS {
+				log.Warningf("DoH unavailable, falling back to plaintext DNS: %s", e)
+				return
+			}
 			log.Infof("Switching endpoint: %s", e)
 		},
 	}
-	// When explicitly allowed, fallback on system DNS and set a short min test
-	// interval for when plain DNS protocol is used so we go back on safe DoH as
-	// soon as possible. This allows automatic handling of captive portals as
-	// well as NTP / DNS inter-dependency on some routers, when NTP needs DNS to
-	// sync the time, and DoH needs time properly set to establish a TLS session.
-	m.Providers = append(m.Providers, endpoint.ProviderFunc(func(ctx context.Context) ([]endpoint.Endpoint, error) {
-		if !allowPlainDNS {
-			// Fallback disabled.
-			return nil, nil
+	if c.Debug {
+		m.DebugLog = func(msg string) {
+			log.Debug(msg)
 		}
-		ips := systemDNS()
-		endpoints := make([]endpoint.Endpoint, 0, len(ips)+1)
-		for _, ip := range ips {
-			endpoints = append(endpoints, &endpoint.DNSEndpoint{
-				Addr: net.JoinHostPort(ip, "53"),
-			})
+	}
+	if c.DisableFallback {
+		return m
+	}
+
+	if c.DetectCaptivePortals {
+		m.Fallback = func([]error) []endpoint.Endpoint {
+			return plainDNSEndpoints(systemDNS())
 		}
-		// Add NextDNS anycast IP in case none of the system DNS works or we did
-		// not find any.
-		endpoints = append(endpoints, &endpoint.DNSEndpoint{
-			Addr: "45.90.28.0:53",
-		})
-		return endpoints, nil
-	}))
+	} else {
+		built, err := time.Parse(time.RFC3339, buildDate)
+		start := time.Now()
+		if err != nil || !start.Before(built) {
+			return m
+		}
+		enableClockRecovery(m, systemDNS, start, built)
+	}
 	m.EndpointTester = func(e endpoint.Endpoint) endpoint.Tester {
 		if e.Protocol() == endpoint.ProtocolDNS {
-			// Return a tester than never fail so we are always selected as
-			// a last resort when all other endpoints failed.
+			// Avoid sending a plaintext probe. Retry DoH frequently instead.
 			return func(ctx context.Context, testDomain string) error {
 				return nil
 			}
@@ -698,12 +699,57 @@ func nextdnsEndpointManager(log host.Logger, debug, allowPlainDNS bool, systemDN
 		}
 		return 0 // use default MinTestInterval
 	}
-	if debug {
-		m.DebugLog = func(msg string) {
-			log.Debug(msg)
-		}
-	}
 	return m
+}
+
+// A router without a battery-backed clock may need DNS to find its NTP
+// server before it can verify a DoH certificate. Never restart this window
+// on a network change, even if the system clock subsequently moves back.
+func enableClockRecovery(m *endpoint.Manager, systemDNS func() []string, start, built time.Time) {
+	var recovered atomic.Bool
+	var validFrom atomic.Pointer[time.Time]
+	onConnect := m.OnConnect
+	m.OnConnect = func(ci *endpoint.ConnectInfo) {
+		recovered.Store(true)
+		onConnect(ci)
+	}
+	recovering := func(now time.Time) bool {
+		// Sub uses the monotonic clock across wall-clock corrections.
+		certStart := validFrom.Load()
+		if now.Sub(start) >= 10*time.Minute || !now.Before(built) ||
+			(certStart != nil && !now.Before(*certStart)) {
+			recovered.Store(true)
+		}
+		return !recovered.Load()
+	}
+	m.CanUse = func(e endpoint.Endpoint) bool {
+		return e.Protocol() != endpoint.ProtocolDNS || recovering(time.Now())
+	}
+	m.Fallback = func(errs []error) []endpoint.Endpoint {
+		now := time.Now()
+		if !recovering(now) {
+			return nil
+		}
+		for _, err := range errs {
+			// Go uses Expired for both ends of a certificate's validity period.
+			var invalid x509.CertificateInvalidError
+			if errors.As(err, &invalid) && invalid.Reason == x509.Expired &&
+				invalid.Cert != nil && now.Before(invalid.Cert.NotBefore) {
+				notBefore := invalid.Cert.NotBefore
+				validFrom.Store(&notBefore)
+				return plainDNSEndpoints(systemDNS())
+			}
+		}
+		return nil
+	}
+}
+
+func plainDNSEndpoints(ips []string) []endpoint.Endpoint {
+	endpoints := make([]endpoint.Endpoint, 0, len(ips)+1)
+	for _, ip := range ips {
+		endpoints = append(endpoints, &endpoint.DNSEndpoint{Addr: net.JoinHostPort(ip, "53")})
+	}
+	return append(endpoints, &endpoint.DNSEndpoint{Addr: "45.90.28.0:53"})
 }
 
 func setupClientReporting(p *proxySvc, r discovery.Resolver) {

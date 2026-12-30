@@ -1,6 +1,7 @@
 package config
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -18,6 +19,31 @@ func TestMaxInflightUpstreamRequestsFlagDefault(t *testing.T) {
 	c.Parse("nextdns run", nil, false)
 	if got := c.MaxInflightUpstreamRequests; got != 32 {
 		t.Fatalf("MaxInflightUpstreamRequests = %d, want 32", got)
+	}
+}
+
+func TestDisableFallbackConfig(t *testing.T) {
+	var defaults Config
+	defaults.Parse("nextdns run", nil, false)
+	if defaults.DisableFallback || defaults.DetectCaptivePortals {
+		t.Fatal("both fallback flags should default to false")
+	}
+
+	var saved Config
+	saved.Parse("nextdns run", []string{"-detect-captive-portals", "-disable-fallback"}, false)
+	saved.File = filepath.Join(t.TempDir(), "nextdns.conf")
+	if err := saved.Save(); err != nil {
+		t.Fatal(err)
+	}
+	var loaded Config
+	loaded.Parse("nextdns run", []string{"-config-file", saved.File}, false)
+	if !loaded.DisableFallback || !loaded.DetectCaptivePortals {
+		t.Fatal("expected the override and captive portal preference to persist independently")
+	}
+	var cleared Config
+	cleared.Parse("nextdns run", []string{"-config-file", saved.File, "-disable-fallback=false"}, false)
+	if cleared.DisableFallback || !cleared.DetectCaptivePortals {
+		t.Fatal("clearing the override should preserve the configured captive portal preference")
 	}
 }
 

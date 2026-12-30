@@ -21,6 +21,22 @@ import (
 	"time"
 )
 
+func TestDoHProbePreservesCertificateTimeError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr, _ := newTestH2Transport(t, nil)
+		// The test server's certificate was issued an hour ago.
+		boot := time.Now().Add(-24 * time.Hour)
+		tr.TLSClientConfig.Time = func() time.Time { return boot }
+		e := &DOHEndpoint{Hostname: "example.test", transport: tr}
+		err := endpointTester(e)(t.Context(), TestDomain)
+		var invalid x509.CertificateInvalidError
+		if !errors.As(err, &invalid) || invalid.Reason != x509.Expired ||
+			invalid.Cert == nil || !boot.Before(invalid.Cert.NotBefore) {
+			t.Fatalf("expected a wrapped not-yet-valid certificate error, got %v", err)
+		}
+	})
+}
+
 func TestTransportH2_BlackholeRecovery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tr, connections := newTestH2Transport(t, nil)

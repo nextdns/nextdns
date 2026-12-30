@@ -2,12 +2,17 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/nextdns/nextdns/config"
+	"github.com/nextdns/nextdns/host"
 	"github.com/nextdns/nextdns/resolver/endpoint"
 )
 
@@ -31,7 +36,7 @@ func Test_isLocalhostMode(t *testing.T) {
 	}
 }
 
-func TestNextDNSEndpointManagerPlainDNSFallbackRequiresOptIn(t *testing.T) {
+func TestNextDNSEndpointManagerCaptivePortals(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
 		args      []string
@@ -55,25 +60,196 @@ func TestNextDNSEndpointManagerPlainDNSFallbackRequiresOptIn(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var c config.Config
 			c.Parse("nextdns run", tt.args, false)
-			m := nextdnsEndpointManager(nil, false, c.DetectCaptivePortals, func() []string {
+			m := nextdnsEndpointManager(nil, &c, func() []string {
 				if len(tt.want) == 0 {
 					t.Fatal("system DNS discovery called with fallback disabled")
 				}
 				return tt.systemDNS
-			})
-			fallback := m.Providers[len(m.Providers)-1]
-			endpoints, err := fallback.GetEndpoints(t.Context())
-			if err != nil {
-				t.Fatalf("GetEndpoints() error = %v", err)
+			}, "")
+			var endpoints []endpoint.Endpoint
+			if m.Fallback != nil {
+				endpoints = m.Fallback(nil)
 			}
 			if len(endpoints) != len(tt.want) {
-				t.Fatalf("GetEndpoints() = %v, want %v", endpoints, tt.want)
+				t.Fatalf("Fallback() = %v, want %v", endpoints, tt.want)
 			}
 			for i, addr := range tt.want {
 				if !endpoints[i].Equal(&endpoint.DNSEndpoint{Addr: addr}) {
 					t.Errorf("endpoint %d = %v, want DNS at %s", i, endpoints[i], addr)
 				}
 			}
+		})
+	}
+}
+
+func certTimeError(notBefore time.Time) error {
+	return fmt.Errorf("roundtrip: %w", &tls.CertificateVerificationError{
+		Err: x509.CertificateInvalidError{
+			Cert:   &x509.Certificate{NotBefore: notBefore, NotAfter: notBefore.Add(time.Hour)},
+			Reason: x509.Expired,
+		},
+	})
+}
+
+// Exercise the normal manager selection and query path without network I/O.
+func fallbackManager(t *testing.T, args []string, build string, probe func() error, systemDNS func() []string) *endpoint.Manager {
+	t.Helper()
+	var c config.Config
+	c.Parse("nextdns run", args, false)
+	m := nextdnsEndpointManager(host.NewConsoleLogger("test"), &c, systemDNS, build)
+	m.Providers = m.Providers[1:] // Skip HTTPS record discovery.
+	m.OnChange, m.OnError = nil, nil
+	tester := m.EndpointTester
+	m.EndpointTester = func(e endpoint.Endpoint) endpoint.Tester {
+		if e.Protocol() == endpoint.ProtocolDOH {
+			return func(context.Context, string) error { return probe() }
+		}
+		return tester(e)
+	}
+	return m
+}
+
+func checkQueryProtocol(t *testing.T, m *endpoint.Manager, want endpoint.Protocol) {
+	t.Helper()
+	if err := m.Do(t.Context(), func(e endpoint.Endpoint) error {
+		if e.Protocol() != want {
+			t.Errorf("query used %v, want %v", e, want)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNextDNSFallbackPolicy(t *testing.T) {
+	now := time.Now()
+	built := now.Add(time.Hour).Format(time.RFC3339)
+	future := certTimeError(now.Add(time.Hour))
+	timeout := context.DeadlineExceeded
+	for _, tt := range []struct {
+		name    string
+		build   string
+		err     error
+		args    []string
+		wantDNS bool
+	}{
+		{"cold boot", built, future, nil, true},
+		{"healthy DoH", built, nil, nil, false},
+		{"ordinary outage", built, timeout, nil, false},
+		{"invalid DNS response", built, errors.New("invalid response"), nil, false},
+		{"expired", built, certTimeError(now.Add(-2 * time.Hour)), nil, false},
+		{"wrong hostname", built, x509.HostnameError{}, nil, false},
+		{"unknown CA", built, x509.UnknownAuthorityError{}, nil, false},
+		{"other certificate error", built, x509.CertificateInvalidError{Reason: x509.CANotAuthorizedForThisName, Cert: &x509.Certificate{NotBefore: now.Add(time.Hour)}}, nil, false},
+		{"missing certificate", built, x509.CertificateInvalidError{Reason: x509.Expired}, nil, false},
+		{"plausible clock", now.Add(-time.Hour).Format(time.RFC3339), future, nil, false},
+		{"missing build date", "", future, nil, false},
+		{"invalid build date", "unknown", future, nil, false},
+		{"explicit opt-in", "", timeout, []string{"-detect-captive-portals"}, true},
+		{"disable clock recovery", built, future, []string{"-disable-fallback"}, false},
+		{"disable captive portal first", built, timeout, []string{"-disable-fallback", "-detect-captive-portals"}, false},
+		{"disable captive portal last", built, future, []string{"-detect-captive-portals", "-disable-fallback"}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			discovered := false
+			m := fallbackManager(t, tt.args, tt.build, func() error { return tt.err }, func() []string {
+				discovered = true
+				return []string{"192.0.2.1"}
+			})
+			if err := m.Test(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if discovered != tt.wantDNS {
+				t.Errorf("system DNS discovery = %t, want %t", discovered, tt.wantDNS)
+			}
+			want := endpoint.ProtocolDOH
+			if tt.wantDNS {
+				want = endpoint.ProtocolDNS
+			}
+			checkQueryProtocol(t, m, want)
+		})
+	}
+}
+
+func TestClockFallbackPrefersWorkingDoH(t *testing.T) {
+	built := time.Now().Add(time.Hour).Format(time.RFC3339)
+	future := certTimeError(time.Now().Add(time.Hour))
+	// The first anycast endpoint fails the time check, the second works.
+	attempts := 0
+	m := fallbackManager(t, nil, built, func() error {
+		attempts++
+		if attempts == 1 {
+			return future
+		}
+		return nil
+	}, func() []string {
+		t.Fatal("looked up system DNS despite healthy DoH")
+		return nil
+	})
+	if err := m.Test(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	checkQueryProtocol(t, m, endpoint.ProtocolDOH)
+}
+
+func TestClockFallbackRequiresFreshProbe(t *testing.T) {
+	built := time.Now().Add(time.Hour).Format(time.RFC3339)
+	future := certTimeError(time.Now().Add(time.Hour))
+	var probeErr error
+	m := fallbackManager(t, nil, built, func() error { return probeErr }, func() []string { return nil })
+	for _, step := range []struct {
+		err  error
+		want endpoint.Protocol
+	}{
+		{future, endpoint.ProtocolDNS},
+		{context.DeadlineExceeded, endpoint.ProtocolDOH},
+		{future, endpoint.ProtocolDNS},
+		{nil, endpoint.ProtocolDOH},
+	} {
+		probeErr = step.err
+		if err := m.Test(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		checkQueryProtocol(t, m, step.want)
+	}
+}
+
+func TestClockFallbackStopsBeforeNextQuery(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		buildAfter time.Duration
+		certAfter  time.Duration
+		stopAfter  time.Duration
+		connect    bool
+	}{
+		{"clock reaches build time", time.Minute, time.Hour, time.Minute, false},
+		{"certificate becomes valid", time.Hour, time.Minute, time.Minute, false},
+		{"startup deadline", time.Hour, time.Hour, 10 * time.Minute, false},
+		{"verified connection", time.Hour, time.Hour, time.Minute, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				build := time.Now().Add(tt.buildAfter).Format(time.RFC3339)
+				future := certTimeError(time.Now().Add(tt.certAfter))
+				m := fallbackManager(t, nil, build, func() error { return future }, func() []string { return nil })
+				if err := m.Test(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				// A network change just before the deadline must not extend it.
+				time.Sleep(tt.stopAfter - time.Second)
+				if err := m.Test(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				checkQueryProtocol(t, m, endpoint.ProtocolDNS)
+				time.Sleep(time.Second)
+				if tt.connect {
+					m.OnConnect(&endpoint.ConnectInfo{})
+				}
+				// Do not wait for the next opportunistic test to stop using UDP.
+				checkQueryProtocol(t, m, endpoint.ProtocolDOH)
+				synctest.Wait()
+				checkQueryProtocol(t, m, endpoint.ProtocolDOH)
+			})
 		})
 	}
 }

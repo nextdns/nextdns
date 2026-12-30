@@ -6,23 +6,37 @@ This CLI is mostly aimed at routers and UNIX based systems, but it is also a gre
 
 See the [wiki](https://github.com/nextdns/nextdns/wiki) for installation and usage instructions.
 
-### DNS fallback after upgrading
+### DNS fallback and startup clock recovery
 
-NextDNS no longer allows plaintext DNS by default during the first ten minutes
-after startup or a network change. If DoH is unavailable, lookups that need
-NextDNS can fail until the encrypted connection recovers.
+By default, if DNS over HTTPS (DoH) is unavailable, lookups that need NextDNS
+fail. Blocking DoH or changing networks does not enable plaintext DNS.
 
-Before upgrading a router, check how it sets its clock after a power loss.
-An incorrect clock can prevent DoH certificate validation. If the router
-needs NextDNS to resolve its NTP server's hostname, it may then be unable
-to set the time. Use a battery-backed clock or configure a trusted NTP
-server by IP address so the router can set its clock without DNS.
+There is one exception for devices that need DNS to set their clock. During
+the first ten minutes after startup, NextDNS can use plaintext DNS only if
+all DoH endpoints fail, a DoH probe reports a certificate that is not yet
+valid, and the system clock predates the binary's build time. Recovery ends
+when the clock reaches the build time or the certificate's start date,
+DoH connects, or the ten minutes elapse, whichever comes first. Network
+changes never restart the window. Builds without an embedded timestamp
+skip this exception.
 
-If you need plaintext DNS to sign in to a captive portal or set the clock,
-`-detect-captive-portals=true` allows fallback whenever DoH is unavailable.
-This applies to ordinary client queries too. A network that blocks DoH can
-then read those queries and alter the answers. To restore the default, set
-`-detect-captive-portals=false`.
+- `-detect-captive-portals=true` allows plaintext DNS whenever DoH is
+  unavailable, for example to sign in to a hotel network. The default is
+  `false`.
+- `-disable-fallback=true` prevents all plaintext fallback for NextDNS,
+  including clock recovery, even when `-detect-captive-portals=true`. The
+  default is `false`. This setting leaves encrypted DoH failover and
+  explicitly configured forwarders unchanged.
+
+**Privacy.** Both fallback modes can send ordinary client queries over
+plaintext DNS. The network can read those queries and alter the answers.
+
+**Routers without a battery-backed real-time clock (RTC).** After a power
+loss, the router may need DNS to resolve its NTP server's hostname, while
+DoH needs the correct time to verify TLS certificates. Disabling fallback
+can leave both DNS and time synchronization unavailable. Before enabling
+`-disable-fallback`, make sure the router can set its clock independently,
+for example by configuring a trusted NTP server by IP address.
 
 ### Shell completion
 
