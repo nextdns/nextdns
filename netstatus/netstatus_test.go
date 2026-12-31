@@ -125,6 +125,12 @@ func Test_diffAddrs(t *testing.T) {
 			[]net.Addr{strAddr("a")},
 			"b removed",
 		},
+		{
+			"duplicate addr replaced",
+			[]net.Addr{strAddr("a"), strAddr("a")},
+			[]net.Addr{strAddr("a"), strAddr("b")},
+			"b added",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
