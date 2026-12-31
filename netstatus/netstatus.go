@@ -187,16 +187,14 @@ oldIP:
 		}
 		return fmt.Sprintf("%s removed", oip)
 	}
-	if len(oldAddrs) != len(newAddrs) {
-	newIP:
-		for _, nip := range newAddrs {
-			for _, oip := range oldAddrs {
-				if oip.String() == nip.String() {
-					continue newIP
-				}
+newIP:
+	for _, nip := range newAddrs {
+		for _, oip := range oldAddrs {
+			if oip.String() == nip.String() {
+				continue newIP
 			}
-			return fmt.Sprintf("%s added", nip)
 		}
+		return fmt.Sprintf("%s added", nip)
 	}
 	return ""
 }
