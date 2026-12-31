@@ -14,10 +14,36 @@ nextdns completion zsh  > "${fpath[1]}/_nextdns"
 nextdns completion fish > ~/.config/fish/completions/nextdns.fish
 ```
 
+### TCP query limits
+
+The proxy accepts up to 128 TCP connections across all listeners. Each
+connection can process four queries at once. If more queries arrive, the
+proxy queues up to 32 additional queries totaling at most 65,535 payload
+bytes. Exceeding either queue limit closes that connection.
+
+Queued queries and idle connections do not count toward
+`-max-inflight-requests`. The `-timeout` setting applies when resolution
+starts. Disconnecting cancels outstanding lookups and discards queued queries.
+
 ### Cache diagnostics
 
 Use `nextdns cache-stats` for cache diagnostics. The `cache-keys` command has been
 removed.
+
+### Interface-based profiles
+
+A rule such as `-profile tun0=abc123` matches queries received on the addresses of
+that interface. If the interface is absent or has no addresses, other profile rules
+continue to apply. NextDNS checks for interface changes every ten seconds and
+updates the rule when the interface appears, disappears, or changes addresses.
+
+The first interface scan runs in the background. Until it succeeds, NextDNS skips
+interface rules and uses the next matching rule or the configured default. After
+a successful scan, interface rules participate in their configured order. If a
+later scan fails, NextDNS keeps using the last complete snapshot.
+
+On Windows, UDP queries use the other profile rules because the UDP listener
+does not supply the destination address needed for interface matching.
 
 ### OpenWrt IPv6 relay DNS
 

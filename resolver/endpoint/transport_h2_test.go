@@ -21,6 +21,50 @@ import (
 	"time"
 )
 
+func TestDoHProbePreservesCertificateTimeError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr, _ := newTestH2Transport(t, nil)
+		// The test server's certificate was issued an hour ago.
+		boot := time.Now().Add(-24 * time.Hour)
+		tr.TLSClientConfig.Time = func() time.Time { return boot }
+		e := &DOHEndpoint{Hostname: "example.test", transport: tr}
+		err := endpointTester(e)(t.Context(), TestDomain)
+		var invalid x509.CertificateInvalidError
+		if !errors.As(err, &invalid) || invalid.Reason != x509.Expired ||
+			invalid.Cert == nil || !boot.Before(invalid.Cert.NotBefore) {
+			t.Fatalf("expected a wrapped not-yet-valid certificate error, got %v", err)
+		}
+		// Reuse the rejected handshake. Only the time changes for the
+		// positive case. The endpoint name and trust roots must still match.
+		roots := tr.TLSClientConfig.RootCAs
+		untrusted := x509.NewCertPool()
+		for _, tc := range []struct {
+			name  string
+			host  string
+			roots *x509.CertPool
+			now   time.Time
+			want  bool
+		}{
+			{"trusted peer", e.Hostname, roots, boot, true},
+			{"untrusted wrong host", "other.test", untrusted, boot, false},
+			{"untrusted correct host", e.Hostname, untrusted, boot, false},
+			{"trusted wrong host", "other.test", roots, boot, false},
+			{"missing hostname", "", roots, boot, false},
+			{"certificate already valid", e.Hostname, roots, invalid.Cert.NotBefore, false},
+			{"expired", e.Hostname, roots, invalid.Cert.NotAfter.Add(time.Second), false},
+		} {
+			got := certificateTimeError(err, tc.host, tc.roots, tc.now)
+			var future *NotYetValidError
+			if errors.As(got, &future) != tc.want {
+				t.Errorf("%s: clock recovery = %t, want %t", tc.name, future != nil, tc.want)
+			}
+			if !errors.Is(got, err) {
+				t.Errorf("%s: lost the original TLS error", tc.name)
+			}
+		}
+	})
+}
+
 func TestTransportH2_BlackholeRecovery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tr, connections := newTestH2Transport(t, nil)

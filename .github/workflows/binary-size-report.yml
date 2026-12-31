@@ -5,13 +5,12 @@ on:
     branches-ignore:
       - master
 
-permissions:
-  contents: read
-  issues: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   find_pr:
+    permissions:
+      pull-requests: read
     name: Find pull request
     runs-on: ubuntu-latest
     outputs:
@@ -52,6 +51,8 @@ jobs:
             core.setOutput("head_ref", branch);
 
   report_linux_windows:
+    permissions:
+      contents: read
     name: Compare size (linux/windows)
     needs: find_pr
     if: needs.find_pr.outputs.found == 'true'
@@ -88,6 +89,8 @@ jobs:
           path: report-linux-windows.txt
 
   report_darwin:
+    permissions:
+      contents: read
     name: Compare size (darwin)
     needs: find_pr
     if: needs.find_pr.outputs.found == 'true'
@@ -124,6 +127,8 @@ jobs:
           path: report-darwin.txt
 
   comment:
+    permissions:
+      pull-requests: write
     name: Comment pull request
     needs:
       - find_pr

@@ -46,9 +46,9 @@ type DOH struct {
 	// ExtraHeaders specifies headers to be added to all DoH requests.
 	ExtraHeaders http.Header
 
-	// ClientInfo is called for each query in order gather client information to
-	// embed with the request.
-	ClientInfo func(query.Query) ClientInfo
+	// ClientInfo returns the client information to send with the request.
+	// profileID is the profile selected by GetProfileURL, or empty if unset.
+	ClientInfo func(q query.Query, profileID string) ClientInfo
 
 	mu           sync.RWMutex
 	lastModified map[string]time.Time // per URL last conf last modified
@@ -56,13 +56,13 @@ type DOH struct {
 
 // resolve perform the the DoH call.
 func (r *DOH) resolve(ctx context.Context, q query.Query, buf []byte, rt http.RoundTripper, limiter *requestLimiter) (n int, i ResolveInfo, err error) {
-	var ci ClientInfo
-	if r.ClientInfo != nil {
-		ci = r.ClientInfo(q)
-	}
 	url := r.URL
 	if r.GetProfileURL != nil {
 		url, i.Profile = r.GetProfileURL(q)
+	}
+	var ci ClientInfo
+	if r.ClientInfo != nil {
+		ci = r.ClientInfo(q, i.Profile)
 	}
 	if url == "" {
 		url = "https://0.0.0.0"

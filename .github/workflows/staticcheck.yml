@@ -10,6 +10,8 @@ on:
 
 jobs:
   check:
+    permissions:
+      contents: read
     name: Run Check
     strategy:
       matrix:

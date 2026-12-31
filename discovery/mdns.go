@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -45,9 +46,10 @@ var (
 type MDNS struct {
 	OnError func(err error)
 
-	mu    sync.RWMutex
-	addrs map[string]mdnsEntry
-	names map[string]mdnsEntry
+	mu           sync.RWMutex
+	addrs        map[string]mdnsEntry
+	names        map[string]mdnsEntry
+	associations int
 }
 
 type mdnsEntry struct {
@@ -221,23 +223,35 @@ func (r *MDNS) read(ctx context.Context, conn *net.UDPConn) {
 		r.mu.Lock()
 		for addr, name := range entries {
 			if isValidName(name) {
-				if r.addrs == nil {
-					r.addrs = map[string]mdnsEntry{}
-					r.names = map[string]mdnsEntry{}
-				}
 				name := absDomainName([]byte(name))
-				h := []byte(name)
-				lowerASCIIBytes(h)
-				key := absDomainName(h)
-				addEntry(r.addrs, addr, name)
-				addEntry(r.names, key, addr)
-				for len(r.names) > mdnsMaxEntries {
-					r.removeOldestEntry()
-				}
+				r.addAssociation(addr, name)
 			}
 		}
 		r.mu.Unlock()
 	}
+}
+
+func (r *MDNS) addAssociation(addr, name string) {
+	if r.addrs == nil {
+		r.addrs = map[string]mdnsEntry{}
+	}
+	if r.names == nil {
+		r.names = map[string]mdnsEntry{}
+	}
+
+	key := prepareHostLookup(name)
+	if hasEntry(r.names, key, addr) {
+		touchEntry(r.addrs, addr)
+		touchEntry(r.names, key)
+		return
+	}
+
+	for r.associations >= mdnsMaxEntries {
+		r.removeOldestEntry()
+	}
+	addEntry(r.addrs, addr, name)
+	addEntry(r.names, key, addr)
+	r.associations++
 }
 
 func (r *MDNS) removeOldestEntry() {
@@ -253,7 +267,11 @@ func (r *MDNS) removeOldestEntry() {
 		addrs := r.names[oldestName].values
 		delete(r.names, oldestName)
 		for _, addr := range addrs {
-			removeEntry(r.addrs, addr, oldestName)
+			removeNameEntry(r.addrs, addr, oldestName)
+		}
+		r.associations -= len(addrs)
+		if r.associations < 0 {
+			r.associations = 0
 		}
 	}
 }
@@ -319,18 +337,33 @@ func addEntry(entries map[string]mdnsEntry, key, value string) {
 	entries[key] = entry
 }
 
-func removeEntry(entries map[string]mdnsEntry, key, value string) {
+func hasEntry(entries map[string]mdnsEntry, key, value string) bool {
+	_, found := slices.BinarySearch(entries[key].values, value)
+	return found
+}
+
+func touchEntry(entries map[string]mdnsEntry, key string) {
 	entry := entries[key]
-	for i, v := range entry.values {
-		if v == value {
-			entry.values = append(entry.values[:i], entry.values[i+1:]...)
-			break
+	entry.lastUpdate = time.Now()
+	entries[key] = entry
+}
+
+func removeNameEntry(entries map[string]mdnsEntry, key, name string) {
+	entry := entries[key]
+	for i, value := range entry.values {
+		if !matchesHostLookup(value, name) {
+			continue
 		}
-	}
-	if len(entry.values) == 0 {
-		delete(entries, key)
-	} else {
-		entries[key] = entry
+		// addAssociation stores each canonical name once per address.
+		// Copy the survivors to release the old array without modifying
+		// previously returned lookup results.
+		entry.values = slices.Concat(entry.values[:i], entry.values[i+1:])
+		if len(entry.values) == 0 {
+			delete(entries, key)
+		} else {
+			entries[key] = entry
+		}
+		return
 	}
 }
 

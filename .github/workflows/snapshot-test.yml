@@ -9,6 +9,9 @@ on:
 
 jobs:
   integration:
+    permissions:
+      actions: read
+      checks: write
     runs-on: ubuntu-latest
     if: ${{ github.event.workflow_run.conclusion == 'success' }}
     timeout-minutes: 30
@@ -17,11 +20,14 @@ jobs:
       matrix:
         include:
           - os: fedora
+            package: rpm
             image: fedora-44-1.7
             url: https://dl.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2
           - os: ubuntu
+            package: deb
             url: https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
           - os: debian
+            package: deb
             url: https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2
     steps:
       - name: Download artifact
@@ -44,23 +50,22 @@ jobs:
             });
             var fs = require('fs');
             fs.writeFileSync('${{github.workspace}}/dist.zip', Buffer.from(download.data));
-      - name: Unzip artifact
-        run: |
-          unzip dist.zip
       - name: Advertise check in PR
         id: initcheck
         uses: actions/github-script@v8
         with:
           script: |
-            const fs = require('fs'),
-                  sha = fs.readFileSync('SHA', 'utf8'),
-                  args = {
-                    owner: context.repo.owner,
-                    repo: context.repo.repo,
-                    head_sha: sha,
-                    name: 'Test snapshot on ${{ matrix.os }}',
-                    status: 'in_progress'
-                  };
+            const sha = context.payload.workflow_run.head_sha;
+            if (!/^[0-9a-f]{40}$/.test(sha)) {
+              throw new Error('Invalid workflow head SHA');
+            }
+            const args = {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              head_sha: sha,
+              name: 'Test snapshot on ${{ matrix.os }}',
+              status: 'in_progress'
+            };
             console.log("Arguments:", args);
             let result = await github.rest.checks.create(args);
             console.log("Result:", result);
@@ -93,10 +98,10 @@ jobs:
           . /etc/os-release
           case $ID in
             ubuntu|debian)
-              dpkg -i /data/nextdns*_linux_amd64.deb
+              dpkg -i /data/nextdns.deb
               ;;
             fedora)
-              rpm -ivh /data/nextdns*_linux_amd64.rpm
+              rpm -ivh /data/nextdns.rpm
               ;;
           esac
 
@@ -119,10 +124,20 @@ jobs:
           rm -rf share
           mkdir -p share
           cp test share/
-          for pkg in nextdns*_linux_amd64.*; do
-            [ -e "$pkg" ] || continue
-            cp "$pkg" share/
-          done
+          python3 - <<'PY'
+          import re
+          import shutil
+          import zipfile
+
+          package = '${{ matrix.package }}'
+          pattern = re.compile(rf'nextdns[^/]*_linux_amd64\.{package}')
+          with zipfile.ZipFile('dist.zip') as archive:
+              matches = [entry for entry in archive.infolist() if pattern.fullmatch(entry.filename)]
+              if len(matches) != 1:
+                  raise SystemExit(f'Expected one Linux amd64 {package} package, found {len(matches)}')
+              with archive.open(matches[0]) as source, open(f'share/nextdns.{package}', 'wb') as dest:
+                  shutil.copyfileobj(source, dest)
+          PY
           cat <<'EOF' > user-data
           #cloud-config
           password: .Linux.
